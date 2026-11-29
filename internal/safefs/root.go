@@ -3,6 +3,7 @@
 package safefs
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -210,20 +211,26 @@ func (r *Root) OpenLock(name string) (*os.File, error) {
 }
 
 func (r *Root) WriteFile(name string, data []byte, mode os.FileMode) error {
-	return r.writeFile(name, data, mode, false)
+	return r.writeFile(name, data, mode, false, nil)
 }
 
 // WriteFileDurable also syncs the pinned parent directory after replacement.
 func (r *Root) WriteFileDurable(name string, data []byte, mode os.FileMode) error {
-	return r.writeFile(name, data, mode, true)
+	return r.writeFile(name, data, mode, true, nil)
 }
 
-func (r *Root) writeFile(name string, data []byte, mode os.FileMode, durable bool) error {
+// ReplaceFileDurable rechecks the existing regular file in the pinned parent
+// before replacement and retains its permissions regardless of the umask.
+func (r *Root) ReplaceFileDurable(name string, before, after []byte, mode os.FileMode) error {
+	return r.writeFile(name, after, mode.Perm(), true, &before)
+}
+
+func (r *Root) writeFile(name string, data []byte, mode os.FileMode, durable bool, expected *[]byte) error {
 	name, err := local(name)
 	if err != nil {
 		return err
 	}
-	d, err := r.directory(filepath.Dir(name), true, 0755)
+	d, err := r.directory(filepath.Dir(name), expected == nil, 0755)
 	if err != nil {
 		return err
 	}
@@ -246,6 +253,12 @@ func (r *Root) writeFile(name string, data []byte, mode os.FileMode, durable boo
 		return err
 	}
 	defer d.Remove(tmp)
+	if expected != nil {
+		if err := f.Chmod(mode); err != nil {
+			f.Close()
+			return err
+		}
+	}
 	if _, err = f.Write(data); err != nil {
 		f.Close()
 		return err
@@ -256,6 +269,20 @@ func (r *Root) writeFile(name string, data []byte, mode os.FileMode, durable boo
 	}
 	if err = f.Close(); err != nil {
 		return err
+	}
+	if expected != nil {
+		current, err := regular(d, base, os.O_RDONLY, 0)
+		if err != nil {
+			return err
+		}
+		info, statErr := current.Stat()
+		actual, readErr := io.ReadAll(io.LimitReader(current, int64(len(*expected))+1))
+		current.Close()
+		entry, entryErr := d.Lstat(base)
+		if statErr != nil || readErr != nil || entryErr != nil || !os.SameFile(info, entry) ||
+			entry.Mode() != mode || !bytes.Equal(actual, *expected) {
+			return fmt.Errorf("destination %q changed before replacement", name)
+		}
 	}
 	// Rename replaces the directory entry; it never writes through a substituted
 	// destination symlink or hard link. Both names use the same pinned directory.

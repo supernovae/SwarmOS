@@ -304,6 +304,8 @@ Every leaf command accepts `--json` for scripting (for example, `swarm issue cla
 
 To upgrade an existing repository, install the new swarm and rerun `swarm repo init`. It updates every generated file you haven't changed (workflows, their pins, slash commands, prompts, and templates) and lists the customized files it kept. Run `swarm repo init --dry-run --verbose` first to see what will change, including diffs for the files you customized, or run `/swarm-onboard` in your coding agent to merge them with you. Review the diff and commit it like any other change.
 
+For customized managed role prompts, start with the current versions committed and run `swarm repo init --merge-prompts --dry-run`. The preview uses the prior template from local Git history to show how your edits and the upstream changes fit together. Run `swarm repo init --merge-prompts` to apply clean proposals. If the preview asks for a manual decision, resolve the flagged prompt or metadata first. Review and commit the prompt and managed manifest changes, then run `swarm repo doctor` for guidance on affected WorkUnits.
+
 For an existing approved WorkUnit PR, use `pr work` to develop or fix its implementation, `pr stage` to record an interactive plan or implementation in the PR worktree, and `pr rebase` to update ancestry. None publishes the candidate branch; only `pr submit` does. Maintainers revise PRs with upstream write access; contributors revise their own fork PRs with `--fork`. See [Continuing an Existing PR](docs/developer.md#continuing-an-existing-pr) for approvals, conflicts, and publication.
 
 ---

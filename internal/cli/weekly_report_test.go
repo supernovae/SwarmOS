@@ -78,7 +78,7 @@ func weeklyTree(t *testing.T, root string) map[string]string {
 
 func weeklyRunCLI(t *testing.T, root string, tr tracker.Tracker, args ...string) (string, error) {
 	t.Helper()
-	opts := &RootOptions{RepoRoot: root, UpstreamRemote: "origin"}
+	opts := &RootOptions{UpstreamRemote: "origin"}
 	if tr != nil {
 		opts.githubTrackerFunc = func(slug string) (tracker.Tracker, error) {
 			if slug != "octo/swarm" {
@@ -91,7 +91,7 @@ func weeklyRunCLI(t *testing.T, root string, tr tracker.Tracker, args ...string)
 	var out, stderr bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&stderr)
-	cmd.SetArgs(append([]string{"repo", "weekly-report"}, args...))
+	cmd.SetArgs(append([]string{"--root", root, "repo", "weekly-report"}, args...))
 	err := cmd.ExecuteContext(t.Context())
 	if strings.Contains(out.String()+stderr.String()+fmt.Sprint(err), privateWeekly) {
 		t.Fatal("report emitted private fixture data")
@@ -100,6 +100,47 @@ func weeklyRunCLI(t *testing.T, root string, tr tracker.Tracker, args ...string)
 		t.Fatalf("unexpected stderr: %s", stderr.String())
 	}
 	return out.String(), err
+}
+
+func TestWeeklyReportUnavailableWorktreeGitPointer(t *testing.T) {
+	checkout := filepath.Join(t.TempDir(), privateWeekly)
+	root := filepath.Join(checkout, ".swarm", "worktrees", "issue-622")
+	pointer := filepath.Join(checkout, "missing-git-metadata")
+	weeklyWrite(t, root, ".git", []byte("gitdir: "+pointer+"\n"))
+	before := weeklyTree(t, checkout)
+
+	for _, format := range []struct {
+		name string
+		args []string
+	}{
+		{name: "markdown"},
+		{name: "json", args: []string{"--json"}},
+	} {
+		t.Run(format.name, func(t *testing.T) {
+			output, err := weeklyRunCLI(t, root, nil, append([]string{"--week", "2024-12-30"}, format.args...)...)
+			if err == nil || !strings.Contains(err.Error(), "main checkout") || !strings.Contains(err.Error(), "--root") {
+				t.Fatalf("expected main checkout guidance, got %v", err)
+			}
+			if output != "" {
+				t.Fatal("setup failure emitted report output")
+			}
+			if after := weeklyTree(t, checkout); !reflect.DeepEqual(before, after) {
+				t.Fatal("setup failure changed the checkout")
+			}
+		})
+	}
+}
+
+func TestWeeklyReportInvalidTrackerConfig(t *testing.T) {
+	root := filepath.Join(t.TempDir(), privateWeekly)
+	weeklyWrite(t, root, ".swarm/config.yaml", []byte("tracker: "+root+"\n"))
+	output, err := weeklyRunCLI(t, root, nil, "--week", "2024-12-30")
+	if err == nil || !strings.Contains(err.Error(), "Check the tracker in .swarm/config.yaml") {
+		t.Fatalf("expected tracker configuration guidance, got %v", err)
+	}
+	if output != "" {
+		t.Fatal("setup failure emitted report output")
+	}
 }
 
 func weeklyTime(t *testing.T, value string) time.Time {

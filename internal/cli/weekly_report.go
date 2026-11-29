@@ -44,7 +44,7 @@ func newWeeklyReportCmd(opts *RootOptions) *cobra.Command {
 			}
 			tr, err := resolved.resolveTracker(cmd)
 			if err != nil {
-				return fmt.Errorf("weekly report tracker: %w", err)
+				return errors.New("weekly report tracker setup failed. Check the tracker in .swarm/config.yaml and, for GitHub, verify the upstream remote, repository selection, and authentication")
 			}
 			slug := ""
 			if tr.BackendName() != "local" {
@@ -69,18 +69,18 @@ func weeklyReportOptions(ctx context.Context, opts *RootOptions, cmd *cobra.Comm
 	resolved := *opts
 	if resolved.Repo != "" {
 		if err := registry.ValidateRepoSlug(resolved.Repo); err != nil {
-			return resolved, err
+			return resolved, errors.New("--repo requires an owner/repo identifier")
 		}
 	}
 	if cmd.Flags().Changed("fork-remote") && !resolved.Fork {
 		return resolved, errors.New("unexpected fork remote")
 	}
 	if err := resolved.loadUpstreamRemote(cmd); err != nil {
-		return resolved, err
+		return resolved, errors.New("check the upstream remote in the node profile or pass a valid --upstream-remote")
 	}
 	if resolved.Fork {
 		if err := resolved.checkForkRemoteName(); err != nil {
-			return resolved, err
+			return resolved, errors.New("--fork-remote must name a valid Git remote distinct from the upstream remote")
 		}
 	}
 	if resolved.RepoRoot == "" {
@@ -95,7 +95,7 @@ func weeklyReportOptions(ctx context.Context, opts *RootOptions, cmd *cobra.Comm
 				return nil
 			})
 			if err != nil && !os.IsNotExist(err) {
-				return resolved, err
+				return resolved, errors.New("cannot read the repository registry. Check the registry or pass --root for the main checkout")
 			}
 			for _, entry := range entries {
 				if strings.EqualFold(entry.Repo, resolved.Repo) {
@@ -108,8 +108,12 @@ func weeklyReportOptions(ctx context.Context, opts *RootOptions, cmd *cobra.Comm
 		}
 	}
 	root, _, err := workspace.ResolveCoordinatorRoot(gitcredential.WithLocalObservation(ctx), resolved.RepoRoot)
+	if err != nil {
+		// The shared resolver includes local paths in its diagnostic.
+		return resolved, errors.New("cannot verify the main checkout from the managed worktree. Run from the main checkout or pass --root <main-checkout>")
+	}
 	resolved.RepoRoot = root
-	return resolved, err
+	return resolved, nil
 }
 
 func renderWeeklyReportMarkdown(w io.Writer, report workflow.WeeklyReport) error {

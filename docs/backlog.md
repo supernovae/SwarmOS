@@ -30,7 +30,7 @@ At the top of the report is **Backlog at a Glance**, one row per lane:
 | **Probably duplicates** | Issues that share most of their wording with an older open issue | Compare the two, then close one or merge the details by hand |
 | **Quiet for a while** | No activity for 90 days (change with `--stale-days`, or `--stale-days 0` to turn off) | Ask whether it still matters, or close it |
 | **Ask the author** | Raw issues missing an Objective, Constraints, or Acceptance Criteria | Let `--normalize` draft them, then ask the author to confirm |
-| **Waiting on something** | Blocked by open dependencies or by protected paths | Unblock the prerequisite first |
+| **Waiting on something** | Waiting for verified prerequisite completion or permission to touch protected paths | Check the reported reason and resolve the prerequisite or update and reapprove the WorkUnit |
 | **Ready for agents** | Approved WorkUnits | Nothing; contributors pick these up with `swarm issue work --next` |
 | **Needs a maintainer decision** | Valid drafts awaiting your approval | Batch small, known fixes; read unknown solutions first |
 

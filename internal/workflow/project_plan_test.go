@@ -1592,3 +1592,40 @@ func TestProjectPlanParentRollupReadOnly(t *testing.T) {
 		t.Fatalf("child bypassed normal triage: %+v, %v", childAfterApply, err)
 	}
 }
+
+func TestRunProjectPlanDependencyEvidence(t *testing.T) {
+	root, eng, tr := setupProjectPlanTestRepo(t)
+	ctx := t.Context()
+	prerequisite, err := tr.CreateIssue(ctx, "Research", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func(title string, n int) int {
+		t.Helper()
+		wu := &contract.WorkUnit{Objective: title, Acceptance: []string{"Verified"}, Workflow: "feature", DependsOn: []int{n}}
+		issue, err := tr.CreateIssue(ctx, title, contract.FormatIssueMarkdown(wu), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return issue.Number
+	}
+	completed := create("Implement the research", prerequisite.Number)
+	blocked := create("Wait for missing prerequisite", 999)
+	if err := tr.CloseIssueCompleted(ctx, prerequisite.Number); err != nil {
+		t.Fatal(err)
+	}
+	report, err := eng.RunProjectPlan(ctx, ProjectPlanOptions{RepoRoot: root, ScanOpen: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := map[int]IssueSenseItem{}
+	for _, item := range report.BacklogItems {
+		items[item.IssueNumber] = item
+	}
+	if item := items[blocked]; item.RecommendedLabel != "swarm:blocked" || !strings.Contains(strings.Join(item.SafetyNotes, " "), "issue #999 has unavailable or invalid issue evidence") {
+		t.Errorf("missing prerequisite: %+v", item)
+	}
+	if item := items[completed]; item.RecommendedLabel != "swarm:draft" || strings.Contains(strings.Join(item.SafetyNotes, " "), "prerequisite completion") {
+		t.Errorf("completed prerequisite: %+v", item)
+	}
+}

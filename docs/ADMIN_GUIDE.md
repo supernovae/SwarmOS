@@ -124,7 +124,7 @@ Use `swarm repo plan --scan` to review parent completion and decide what to work
   - `swarm:ready` — Valid, maintainer-approved `WorkUnit` ready for agents to claim.
   - `swarm:draft` — Valid structured `WorkUnit` awaiting your `swarm issue approve <N>`.
   - `swarm:needs-scope` — Raw or `swarm:community` intake issue missing structured `Objective`, `Constraints`, or `Acceptance Criteria`. Passing `--normalize` with `--apply` converts the issue body into a structured `WorkUnit` draft (`swarm:draft`) for maintainer review.
-  - `swarm:blocked` — Issue waiting on open `depends_on` prerequisites or touching `protected_paths` (`.github/workflows/**`, `.swarm/**`) without `allow_harness_changes: true`.
+  - `swarm:blocked` — Issue waiting on verified completion of `depends_on` prerequisites or touching `protected_paths` (`.github/workflows/**`, `.swarm/**`) without `allow_harness_changes: true`.
   - If issues `#12` and `#15` both declare `internal/api/handler.go` under **Expected Writes**, `swarm repo plan --scan` flags the overlap and places them in separate execution waves. A shared reference in the objective leaves the comparison to the declarations. Issues without a declaration appear as unknown.
 - **Sorts open pull requests into lanes too** (competing, dependency updates, quiet, ready for review, in progress), noting which belong to a WorkUnit. See [Dependency updates without the noise](backlog.md#5-dependency-updates-without-the-noise) for taming Dependabot.
 - **Sorts the backlog into lanes** (stabilize first, probable duplicates, quiet for a while, ask the author, waiting, ready, needs a decision) so a large backlog reads as a short to-do list. See [Owning a Busy Repository](backlog.md) for the full walkthrough and `--stale-days`.
@@ -217,7 +217,9 @@ When a worker runs `swarm issue submit <N>`, SwarmOS opens (or reuses) a linked 
 
 Final code and acceptance review happen in GitHub. For another implementation pass, use `swarm pr work <PR>`; use `swarm pr rebase <PR>` to update ancestry, and `swarm pr submit <PR>` to publish the validated revision to the same PR. A newer target policy requires maintainer approval of the linked issue's baseline. See [Continuing an Existing PR](developer.md#continuing-an-existing-pr).
 
-Once you merge the PR for a Wave 1 issue, any Wave 2 issues that listed it under `depends_on` automatically become eligible for workers on their next `swarm issue claim --next` or `swarm issue work --next` run.
+Once SwarmOS verifies the merge of a Wave 1 issue’s recorded submission, that prerequisite is satisfied for Wave 2 workers running `swarm issue claim --next` or `swarm issue work --next`. GitHub’s **Completed** closure also satisfies a prerequisite when the ledger confirms there is no recorded submission. Use it for finished work such as research that did not need a PR. The local tracker follows the same rule. A recorded submission requires a verified merge, and work without a recorded submission requires an explicit completed closure. An ordinary closure, local draft PR, or branch merge alone leaves the dependency blocked.
+
+For an obsolete edge, edit the dependent with `swarm issue edit <issue-number> --depends-on 7,8` to supply the full replacement list or use `--depends-on=` to clear it. Then run `swarm issue approve <issue-number>` to approve the updated WorkUnit. If the prerequisite’s ledger was archived, a maintainer can restore it with `swarm repo archive restore <prerequisite-number> --apply` before retrying.
 
 ---
 

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"github.com/supernovae/swarmos/internal/agent"
 	"github.com/supernovae/swarmos/internal/contract"
 	"github.com/supernovae/swarmos/internal/harness"
+	"github.com/supernovae/swarmos/internal/lease"
 	"github.com/supernovae/swarmos/internal/safefs"
 	"github.com/supernovae/swarmos/internal/tracker"
 	"github.com/supernovae/swarmos/internal/workspace"
@@ -290,9 +292,12 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 				item.GoalAlignment = "RISK_FLAGGED"
 				item.SafetyNotes = append(item.SafetyNotes, "Touches protected harness or CI paths without allow_harness_changes: true")
 			}
-			depsUnmet := e.LeaseManager.VerifyDependencies(ctx, wu) != nil
+			depsErr := e.LeaseManager.VerifyDependencies(ctx, wu)
+			depsUnmet := errors.Is(depsErr, lease.ErrDependenciesUnmet)
 			if depsUnmet {
-				item.SafetyNotes = append(item.SafetyNotes, "Waiting on open prerequisite depends_on issue(s)")
+				item.SafetyNotes = append(item.SafetyNotes, depsErr.Error())
+			} else if depsErr != nil {
+				return nil, depsErr
 			}
 			switch {
 			case item.GoalAlignment == "RISK_FLAGGED" || depsUnmet:

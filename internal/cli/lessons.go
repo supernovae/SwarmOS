@@ -1,7 +1,13 @@
 package cli
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"os"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 	"github.com/supernovae/swarmos/internal/workflow"
@@ -62,4 +68,93 @@ func newLessonsCmd(rootOpts *RootOptions) *cobra.Command {
 	cmd.Flags().BoolVar(&apply, "apply", false, "Append new lessons to .swarm/rules/lessons.md in the local checkout")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit the lessons report as JSON")
 	return cmd
+}
+
+func newReviewLessonCmd(opts *RootOptions) *cobra.Command {
+	var requestPath, proposalPath string
+	cmd := &cobra.Command{
+		Use:               "review-lesson (--request REQUEST.json | --check PROPOSAL.json)",
+		Short:             "Review a committed lesson against retrospective and Git evidence",
+		Args:              cobra.NoArgs,
+		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			requestMode := cmd.Flags().Changed("request")
+			checkMode := cmd.Flags().Changed("check")
+			if requestMode == checkMode {
+				return errors.New("provide exactly one of --request or --check")
+			}
+			root := opts.resolveRepoRoot()
+			if requestMode {
+				var request workflow.LessonReviewRequest
+				if err := readLessonReviewJSON(requestPath, 2<<20, &request); err != nil {
+					return err
+				}
+				proposal, err := workflow.PreviewLessonReview(cmd.Context(), root, request)
+				if err != nil {
+					return err
+				}
+				return writeJSON(cmd, proposal)
+			}
+			var saved workflow.LessonReviewProposal
+			if err := readLessonReviewJSON(proposalPath, 32<<20, &saved); err != nil {
+				return err
+			}
+			proposal, err := workflow.CheckLessonReview(cmd.Context(), root, saved)
+			if err != nil {
+				return err
+			}
+			diagnostic := cmd.ErrOrStderr()
+			r := proposal.Request
+			fmt.Fprintf(diagnostic, "%s %s:%d (%s), owner %+q, base %s, evidence window [%s, %s)\n",
+				proposal.Status, proposal.Path, r.Line, r.Decision, r.Owner, r.Base, r.Retrospective.Start, r.Retrospective.End)
+			for _, cite := range r.Outcomes {
+				fmt.Fprintf(diagnostic, "  Saved %s #%d (%s) %+q\n", cite.Kind, cite.Number, cite.Position, cite.Note)
+			}
+			for _, cite := range proposal.SourceExcerpts {
+				fmt.Fprintf(diagnostic, "  Git %s:%+q:%d (%s) %+q\n    %+q\n", cite.Commit, cite.Path, cite.Line, cite.Position, cite.Excerpt, cite.Note)
+			}
+			if r.EvidenceGap != "" {
+				fmt.Fprintf(diagnostic, "  Evidence gap %+q\n", r.EvidenceGap)
+			}
+			for _, note := range proposal.Limitations {
+				fmt.Fprintln(diagnostic, " ", note)
+			}
+			_, err = io.WriteString(cmd.OutOrStdout(), proposal.Patch)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&requestPath, "request", "", "Path to a JSON request file")
+	cmd.Flags().StringVar(&proposalPath, "check", "", "Path to a saved JSON proposal file")
+	return cmd
+}
+
+func readLessonReviewJSON(path string, limit int64, dst any) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("lesson review input must be a regular JSON file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > limit || !utf8.Valid(data) {
+		return errors.New("lesson review input must be bounded UTF-8 JSON")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		return fmt.Errorf("decode lesson review JSON: %w", err)
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		return errors.New("lesson review input must contain a single JSON value")
+	}
+	return nil
 }

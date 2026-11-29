@@ -71,6 +71,7 @@ func Command(ctx context.Context, root string, args ...string) (*exec.Cmd, func(
 			return nil, nil, errors.New(RemoteVerificationDeferred)
 		}
 		redact = configureToken(cmd, "")
+		cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1")
 	} else {
 		redact, err = Configure(cmd)
 	}

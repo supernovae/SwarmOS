@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/supernovae/swarmos/internal/agent"
 	"github.com/supernovae/swarmos/internal/contract"
+	"github.com/supernovae/swarmos/internal/coordination"
 	"github.com/supernovae/swarmos/internal/harness"
 	"github.com/supernovae/swarmos/internal/safefs"
 	"github.com/supernovae/swarmos/internal/tracker"
@@ -64,7 +67,70 @@ type IssueSenseItem struct {
 	SuggestedUpdate *contract.WorkUnit `yaml:"suggested_work_unit,omitempty" json:"suggested_work_unit,omitempty"`
 }
 
+type parentChildStatus string
+
+const (
+	childMerged         parentChildStatus = "merged"
+	childCanceled       parentChildStatus = "canceled"
+	childClosedUnmerged parentChildStatus = "closed-unmerged"
+	childUnknown        parentChildStatus = "unknown"
+	childActive         parentChildStatus = "active"
+	childBlocked        parentChildStatus = "blocked"
+	childDraft          parentChildStatus = "draft"
+	childReady          parentChildStatus = "ready"
+)
+
+var parentChildStatuses = [...]parentChildStatus{
+	childMerged, childCanceled, childClosedUnmerged, childUnknown, childActive, childBlocked, childDraft, childReady,
+}
+
+type parentRollupReason string
+
+const (
+	rollupListFailed     parentRollupReason = "Could not list linked children"
+	rollupInvalidChild   parentRollupReason = "Invalid linked child data"
+	rollupForeignChild   parentRollupReason = "Linked child belongs to another repository"
+	rollupUnverifiedRepo parentRollupReason = "Could not verify linked child repository"
+	rollupNoChildren     parentRollupReason = "No linked children"
+	rollupStateFailed    parentRollupReason = "Could not read child state"
+	rollupPRFailed       parentRollupReason = "Could not verify recorded pull request"
+	rollupClosedPR       parentRollupReason = "Pull request closed without merge"
+	rollupNoDelivery     parentRollupReason = "No verified delivery"
+	rollupUnknownState   parentRollupReason = "Unsupported child issue state"
+	rollupCanceled       parentRollupReason = "Child closed as not planned"
+)
+
+type parentDisposition string
+
+const (
+	parentOwnerDecision parentDisposition = "Owner decision"
+	parentClosureReview parentDisposition = "Closure-review candidate"
+	parentInProgress    parentDisposition = "In progress"
+)
+
+type parentChildRollup struct {
+	IssueNumber int                `yaml:"issue_number" json:"issue_number"`
+	IssueURL    string             `yaml:"issue_url,omitempty" json:"issue_url,omitempty"`
+	Status      parentChildStatus  `yaml:"status" json:"status"`
+	Reason      parentRollupReason `yaml:"reason,omitempty" json:"reason,omitempty"`
+	PRNumber    int                `yaml:"pr_number,omitempty" json:"pr_number,omitempty"`
+	PRURL       string             `yaml:"pr_url,omitempty" json:"pr_url,omitempty"`
+}
+
+type parentChildCounts map[parentChildStatus]int
+
+type parentRollup struct {
+	IssueNumber int                  `yaml:"issue_number" json:"issue_number"`
+	IssueURL    string               `yaml:"issue_url,omitempty" json:"issue_url,omitempty"`
+	Complete    bool                 `yaml:"complete" json:"complete"`
+	Disposition parentDisposition    `yaml:"disposition" json:"disposition"`
+	Reasons     []parentRollupReason `yaml:"reasons,omitempty" json:"reasons,omitempty"`
+	Counts      parentChildCounts    `yaml:"counts" json:"counts"`
+	Children    []parentChildRollup  `yaml:"children" json:"children"`
+}
+
 type ProjectPlanReport struct {
+	ParentRollups   []parentRollup      `yaml:"parent_rollups,omitempty" json:"parent_rollups,omitempty"`
 	Warnings        []string            `yaml:"warnings,omitempty" json:"warnings,omitempty"`
 	Mode            string              `yaml:"mode" json:"mode"` // "from-plan" or "backlog-scan"
 	BaseSHA         string              `yaml:"base_sha" json:"base_sha"`
@@ -238,8 +304,10 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 	if now.IsZero() {
 		now = time.Now()
 	}
+	var parents []*tracker.Issue
 	for _, iss := range issues {
 		if iss.IsParent() {
+			parents = append(parents, iss)
 			continue
 		}
 		tps := extractTouchpoints(root, iss.Title+"\n"+iss.Body)
@@ -325,6 +393,21 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 		}
 	}
 
+	if len(parents) > 0 {
+		signals := make(map[int]IssueSenseItem, len(items))
+		for _, item := range items {
+			signals[item.IssueNumber] = item
+		}
+		sort.Slice(parents, func(i, j int) bool { return parents[i].Number < parents[j].Number })
+		for _, parent := range parents {
+			rollup, err := e.collectParentRollup(ctx, parent, signals, now)
+			if err != nil {
+				return nil, err
+			}
+			report.ParentRollups = append(report.ParentRollups, rollup)
+		}
+	}
+
 	if opts.Apply {
 		var owner string
 		if opts.Ready {
@@ -373,6 +456,203 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 	report.ExecutionWaves, report.UnscheduledIssues = computeExecutionWaves(items)
 	report.SummaryMarkdown = renderBacklogScanMarkdown(report, opts.Apply, opts.Normalize)
 	return report, e.publishProjectPlan(ctx, opts, report)
+}
+
+// A parsed reference is repository-scoped, including when it is foreign.
+type rollupReference struct {
+	host   string
+	slug   string
+	number int
+}
+
+var rollupRepoSegment = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
+var rollupHost = regexp.MustCompile(`^[a-zA-Z0-9.-]+$`)
+
+func parseRollupEvidence(raw, kind string, number int) (rollupReference, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || !rollupHost.MatchString(u.Host) ||
+		u.User != nil || strings.ContainsAny(raw, "%?#") {
+		return rollupReference{}, false
+	}
+	parts := strings.Split(u.Path, "/")
+	if len(parts) != 5 || parts[3] != kind || parts[4] != strconv.Itoa(number) {
+		return rollupReference{}, false
+	}
+	for _, segment := range parts[1:3] {
+		if !rollupRepoSegment.MatchString(segment) || segment == "." || segment == ".." {
+			return rollupReference{}, false
+		}
+	}
+	return rollupReference{strings.ToLower(u.Host), strings.ToLower(parts[1] + "/" + parts[2]), number}, true
+}
+
+func (p *parentRollup) markIncomplete(reason parentRollupReason) {
+	p.Complete = false
+	if !slices.Contains(p.Reasons, reason) {
+		p.Reasons = append(p.Reasons, reason)
+	}
+}
+
+func rollupCancellation(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return nil
+}
+
+func (e *Engine) collectParentRollup(ctx context.Context, parent *tracker.Issue, signals map[int]IssueSenseItem, now time.Time) (parentRollup, error) {
+	p := parentRollup{IssueNumber: parent.Number, Complete: true,
+		Counts: make(parentChildCounts, len(parentChildStatuses)), Children: []parentChildRollup{}}
+	for _, status := range parentChildStatuses {
+		p.Counts[status] = 0
+	}
+	local := e.Tracker.BackendName() == "local"
+	parentRef, hasParentURL := parseRollupEvidence(parent.HTMLURL, "issues", parent.Number)
+	upstream, hasUpstream := e.Tracker.(interface{ UpstreamRepo() string })
+	verifiedParent := hasParentURL && (local || (hasUpstream && strings.EqualFold(parentRef.slug, upstream.UpstreamRepo())))
+	if verifiedParent {
+		p.IssueURL = parent.HTMLURL
+	}
+
+	rows, err := e.Tracker.ListSubIssues(ctx, parent.Number)
+	if canceled := rollupCancellation(ctx, err); canceled != nil {
+		return p, canceled
+	}
+	if err != nil {
+		p.markIncomplete(rollupListFailed)
+	}
+	seen := make(map[rollupReference]bool, len(rows))
+	for _, issue := range rows {
+		if issue == nil || issue.Number <= 0 || issue.IsPullRequest {
+			p.markIncomplete(rollupInvalidChild)
+			continue
+		}
+		child := parentChildRollup{IssueNumber: issue.Number}
+		ref, hasURL := parseRollupEvidence(issue.HTMLURL, "issues", issue.Number)
+		key := rollupReference{number: issue.Number}
+		if !local {
+			if hasURL {
+				key = ref
+			}
+			switch {
+			case !verifiedParent || !hasURL || ref.host != parentRef.host:
+				child.Reason = rollupUnverifiedRepo
+			case ref.slug != parentRef.slug:
+				child.Reason = rollupForeignChild
+			}
+		}
+		if seen[key] || (child.Reason == "" && issue.Number == parent.Number) {
+			p.markIncomplete(rollupInvalidChild)
+			continue
+		}
+		seen[key] = true
+		if child.Reason != "" {
+			child.Status = childUnknown
+			p.markIncomplete(child.Reason)
+		} else {
+			if hasURL {
+				child.IssueURL = issue.HTMLURL
+			}
+			var err error
+			child, err = e.classifyParentChild(ctx, child, issue, signals[issue.Number], now)
+			if err != nil {
+				return p, err
+			}
+			if child.PRNumber > 0 {
+				prRef, safe := parseRollupEvidence(child.PRURL, "pull", child.PRNumber)
+				if !safe || (!local && (prRef.host != parentRef.host || prRef.slug != parentRef.slug)) {
+					child.PRURL = ""
+				}
+			}
+			if child.Reason == rollupStateFailed || child.Reason == rollupPRFailed {
+				p.markIncomplete(child.Reason)
+			}
+		}
+		p.Children = append(p.Children, child)
+		p.Counts[child.Status]++
+	}
+	if p.Complete && len(p.Children) == 0 {
+		p.Reasons = append(p.Reasons, rollupNoChildren)
+	}
+	switch {
+	case !p.Complete || len(p.Children) == 0 || p.Counts[childUnknown]+p.Counts[childCanceled]+p.Counts[childClosedUnmerged] > 0:
+		p.Disposition = parentOwnerDecision
+	case p.Counts[childMerged] == len(p.Children):
+		p.Disposition = parentClosureReview
+	default:
+		p.Disposition = parentInProgress
+	}
+	return p, ctx.Err()
+}
+
+func (e *Engine) classifyParentChild(ctx context.Context, child parentChildRollup, issue *tracker.Issue, signal IssueSenseItem, now time.Time) (parentChildRollup, error) {
+	switch issue.State {
+	case "closed":
+		if issue.StateReason == "not_planned" {
+			child.Status, child.Reason = childCanceled, rollupCanceled
+			return child, nil
+		}
+	case "open":
+	default:
+		child.Status, child.Reason = childUnknown, rollupUnknownState
+		return child, nil
+	}
+	state, err := e.LeaseManager.GetCurrentState(ctx, issue.Number)
+	if canceled := rollupCancellation(ctx, err); canceled != nil {
+		return child, canceled
+	}
+	if err != nil && !errors.Is(err, coordination.ErrNotFound) {
+		child.Status, child.Reason = childUnknown, rollupStateFailed
+		return child, nil
+	}
+	if state != nil && (state.PRNumber != 0 || state.PRURL != "" || state.PROutcome != nil) {
+		inspected, outcome, err := e.LeaseManager.InspectSubmission(ctx, issue.Number)
+		if canceled := rollupCancellation(ctx, err); canceled != nil {
+			return child, canceled
+		}
+		if err != nil {
+			child.Status, child.Reason = childUnknown, rollupPRFailed
+			if inspected == nil {
+				child.Reason = rollupStateFailed
+			}
+			return child, nil
+		}
+		switch outcome.Status {
+		case "merged":
+			if outcome.MergedAt == nil || outcome.MergedAt.IsZero() || strings.TrimSpace(outcome.MergeCommitSHA) == "" ||
+				outcome.SubmittedHeadSHA == "" || outcome.SubmittedHeadSHA != outcome.FinalHeadSHA ||
+				outcome.TargetBranch == "" || (inspected.BaseBranch != "" && inspected.BaseBranch != outcome.TargetBranch) {
+				child.Status, child.Reason = childUnknown, rollupPRFailed
+				return child, nil
+			}
+			child.Status = childMerged
+		case "closed-unmerged":
+			child.Status, child.Reason = childClosedUnmerged, rollupClosedPR
+		case "open":
+			child.Status = childActive
+			if issue.State == "closed" || issue.IsParent() {
+				child.Status, child.Reason = childUnknown, rollupNoDelivery
+			}
+		}
+		child.PRNumber, child.PRURL = outcome.Number, outcome.URL
+		return child, nil
+	}
+	switch {
+	case issue.State == "closed" || issue.IsParent():
+		child.Status, child.Reason = childUnknown, rollupNoDelivery
+	case state != nil && state.Lease.Status == "active" && state.Lease.ExpiresAt.After(now):
+		child.Status = childActive
+	case signal.RecommendedLabel == "swarm:blocked" || slices.Contains(issue.Labels, "swarm:blocked"):
+		child.Status = childBlocked
+	case signal.Approved:
+		child.Status = childReady
+	default:
+		child.Status = childDraft
+	}
+	return child, nil
 }
 
 // publishProjectPlan posts the summary to the tracking issue. The report is
@@ -1674,6 +1954,45 @@ func renderFromPlanMarkdown(report *ProjectPlanReport, epicTitle string, applied
 	return sb.String()
 }
 
+func rollupEvidenceLink(label, evidenceURL string) string {
+	if evidenceURL == "" {
+		return label
+	}
+	return fmt.Sprintf("[%s](<%s>)", label, evidenceURL)
+}
+
+func renderParentRollups(sb *strings.Builder, rollups []parentRollup) {
+	if len(rollups) == 0 {
+		return
+	}
+	sb.WriteString("\n#### Parent completion\n\n")
+	for _, p := range rollups {
+		countsLabel := "Children"
+		if !p.Complete {
+			countsLabel = "Observed children (incomplete)"
+		}
+		fmt.Fprintf(sb, "- **%s — %s**\n", rollupEvidenceLink(fmt.Sprintf("#%d", p.IssueNumber), p.IssueURL), p.Disposition)
+		counts := make([]string, 0, len(parentChildStatuses))
+		for _, status := range parentChildStatuses {
+			counts = append(counts, fmt.Sprintf("%d %s", p.Counts[status], status))
+		}
+		fmt.Fprintf(sb, "  - %s (%d) · %s\n", countsLabel, len(p.Children), strings.Join(counts, ", "))
+		for _, reason := range p.Reasons {
+			fmt.Fprintf(sb, "  - %s\n", reason)
+		}
+		for _, child := range p.Children {
+			fmt.Fprintf(sb, "  - %s · %s", rollupEvidenceLink(fmt.Sprintf("#%d", child.IssueNumber), child.IssueURL), child.Status)
+			if child.PRNumber != 0 {
+				fmt.Fprintf(sb, " · %s", rollupEvidenceLink(fmt.Sprintf("PR #%d", child.PRNumber), child.PRURL))
+			}
+			if child.Reason != "" {
+				fmt.Fprintf(sb, " · %s", child.Reason)
+			}
+			sb.WriteByte('\n')
+		}
+	}
+}
+
 func renderBacklogScanMarkdown(report *ProjectPlanReport, applied, normalized bool) string {
 	var readyCount, draftCount, needsScopeCount, blockedCount int
 	for _, it := range report.BacklogItems {
@@ -1701,6 +2020,7 @@ func renderBacklogScanMarkdown(report *ProjectPlanReport, applied, normalized bo
 	if line := renderDimensionTally(report.BacklogItems); line != "" {
 		sb.WriteString(line)
 	}
+	renderParentRollups(&sb, report.ParentRollups)
 	renderLanesSection(&sb, report.Lanes, report.BacklogItems)
 	renderPRSection(&sb, report.PRLanes, report.PullRequests)
 	if report.PRScanError != "" {

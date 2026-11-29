@@ -22,10 +22,12 @@ import (
 
 	"github.com/supernovae/swarmos/internal/agent"
 	"github.com/supernovae/swarmos/internal/contract"
+	"github.com/supernovae/swarmos/internal/gitcredential"
 	"github.com/supernovae/swarmos/internal/lease"
 	"github.com/supernovae/swarmos/internal/sandbox"
 	"github.com/supernovae/swarmos/internal/tracker"
 	"github.com/supernovae/swarmos/internal/validation"
+	"github.com/supernovae/swarmos/internal/workspace"
 )
 
 func TestWorkValidationReportPropagation(t *testing.T) {
@@ -3381,6 +3383,124 @@ func TestWorkTransientValidationRetryInfrastructure(t *testing.T) {
 				t.Fatalf("lost execution diagnostic: %v", err)
 			}
 
+		})
+	}
+}
+
+func TestWorkTransientValidationRetryNativePreExec(t *testing.T) {
+	for _, mode := range []string{"recovered", "persistent", "mixed"} {
+		t.Run(mode, func(t *testing.T) {
+			recovery := filepath.Join(t.TempDir(), "recovered")
+			e, issue := repairFixture(t, "1", func(root string) {
+				policy := fmt.Sprintf(`required_checks:
+  - name: startup
+    command: 'echo startup; test -f repaired.txt || test -f "%s" || exit 7'
+    timeout: 1m
+  - name: other
+    command: 'echo other; test -f repaired.txt || test -f "%s" || exit 2'
+    timeout: 1m
+  - name: control
+    command: echo control
+    timeout: 1m
+protected_paths:
+  - .swarm/validation/**
+`, recovery, recovery)
+				if err := os.WriteFile(filepath.Join(root, ".swarm", "validation", "required-checks.yaml"), []byte(policy), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			})
+			attempts := 0
+			prompts := repairDeveloper(e, writeFile("candidate.txt", "candidate\n"), func(dir string) error {
+				state, err := e.LeaseManager.GetCurrentState(t.Context(), issue)
+				if mode != "mixed" || attempts != 1 || err != nil || state.ValidationRepairCount != 1 ||
+					state.RepairRetryReservation == nil || state.RepairRetryReservation.ClaimID != state.Lease.ClaimID {
+					t.Fatalf("unexpected repair after %d policy runs: %+v %v", attempts, state, err)
+				}
+				return writeFile("repaired.txt", "repaired\n")(dir)
+			})
+			testerCalls := trackTransientRetryTesters(e)
+			type identity struct{ head, tree string }
+			var candidates []identity
+			candidate := func(ctx context.Context, dir string) identity {
+				head, err := gitcredential.Output(ctx, dir, "rev-parse", "--verify", "HEAD^{commit}")
+				if err != nil {
+					t.Fatal(err)
+				}
+				tree, err := workspace.CheckpointTree(ctx, dir)
+				if err != nil || tree == "" {
+					t.Fatalf("checkpoint tree %q: %v", tree, err)
+				}
+				return identity{strings.TrimSpace(string(head)), tree}
+			}
+			e.validateRequiredChecks = func(ctx context.Context, dir string, wu *contract.WorkUnit, opts validation.ValidateOptions) (*validation.ValidationReport, error) {
+				attempts++
+				before := candidate(ctx, dir)
+				candidates = append(candidates, before)
+				report, err := validation.Validate(ctx, dir, wu, opts)
+				if report == nil || len(report.CheckOutcomes) != 3 || before != candidate(ctx, dir) {
+					t.Fatalf("incomplete run or changed checkpoint: %+v %v", report, err)
+				}
+				wantFailure := attempts == 1 || mode == "persistent"
+				for i, name := range []string{"startup", "other", "control"} {
+					outcome := &report.CheckOutcomes[i]
+					wantPass := !wantFailure || name == "control"
+					if outcome.Name != name || strings.TrimSpace(outcome.Output) != name || outcome.Passed != wantPass {
+						t.Fatalf("run %d, check %s: %+v", attempts, name, outcome)
+					}
+					// Supply coordinator startup evidence at the report boundary.
+					// The validator regression covers its derivation from the launcher error.
+					if !wantPass && (name == "startup" || mode != "mixed") {
+						outcome.InfrastructureError = true
+					}
+				}
+				if wantFailure {
+					if !errors.Is(err, validation.ErrRequiredCheckFailed) || report.Repair == nil || len(report.Repair.FailedChecks) != 2 {
+						t.Fatalf("missing repair evidence: %+v %v", report.Repair, err)
+					}
+					for i := range report.Repair.FailedChecks {
+						check := &report.Repair.FailedChecks[i]
+						if check.Name == "startup" && check.ExitCode != 7 {
+							t.Fatalf("lost native helper exit code: %+v", check)
+						}
+						if check.Name == "startup" || check.Name == "other" && mode != "mixed" {
+							check.InfrastructureError = true
+						}
+					}
+					if report.Repair.RetryWithoutRepair() != (mode != "mixed") {
+						t.Fatalf("unexpected retry eligibility: %+v", report.Repair)
+					}
+				}
+				if mode == "recovered" && attempts == 1 {
+					if err := os.WriteFile(recovery, nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return report, err
+			}
+			res, err := e.ExecuteWork(t.Context(), WorkOptions{RepoRoot: e.repoRoot, IssueNumber: issue, Owner: "maintainer", AgentName: "mock", Phase: "all", Headless: true})
+			if attempts != 2 || (candidates[0] == candidates[1]) != (mode != "mixed") {
+				t.Fatalf("unexpected validation candidates: %+v, error: %v", candidates, err)
+			}
+			wantRepairs := 0
+			if mode == "mixed" {
+				wantRepairs = 1
+			}
+			state, stateErr := e.LeaseManager.GetCurrentState(t.Context(), issue)
+			if stateErr != nil || state.ValidationRepairCount != wantRepairs || state.RepairRetryReservation != nil ||
+				len(*prompts) != 1+wantRepairs || res == nil || res.RepairRounds != wantRepairs {
+				t.Fatalf("repair state: %+v %v; result: %+v %v; developer calls: %d", state, stateErr, res, err, len(*prompts))
+			}
+			foundPass := slices.ContainsFunc(state.Artifacts, func(a contract.Artifact) bool {
+				return a.Type == contract.ArtifactValidation && a.Verdict == "PASS"
+			})
+			if mode == "persistent" {
+				if !errors.Is(err, validation.ErrRequiredCheckFailed) || !errors.Is(err, errTransientValidationStopped) ||
+					res.Validation == nil || res.ValidationPassed || foundPass || *testerCalls != 0 {
+					t.Fatalf("persistent startup failure: result=%+v err=%v PASS=%t testers=%d", res, err, foundPass, *testerCalls)
+				}
+			} else if err != nil || !res.ValidationPassed || !foundPass || *testerCalls != 1 {
+				t.Fatalf("successful validation: result=%+v err=%v PASS=%t testers=%d", res, err, foundPass, *testerCalls)
+			}
 		})
 	}
 }

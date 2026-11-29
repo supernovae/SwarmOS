@@ -200,6 +200,7 @@ type PreflightResult struct {
 type AgentInspector func(string, *contract.SwarmConfig, bool, string, agent.RunnerOptions, string) (string, sandbox.ToolCapabilityReport, error)
 
 type Engine struct {
+	validateRequiredChecks func(context.Context, string, *contract.WorkUnit, validation.ValidateOptions) (*validation.ValidationReport, error)
 	inspectAgent           AgentInspector
 	probeReadiness         readinessProbe
 	InspectCapabilityEntry func(string) error

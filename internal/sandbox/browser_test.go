@@ -1195,10 +1195,11 @@ func TestNativeFailureCause(t *testing.T) {
 		want string
 	}{
 		{"unknown", secret, ""},
+		{"untyped diagnostic", fmt.Errorf("native pre-exec handshake: %w", secret), ""},
 		{"termination", &nativeTerminationError{secret}, "native termination"},
 		{"exit and termination", errors.Join(exitErr, &nativeTerminationError{secret}), "native termination"},
 		{"nested", fmt.Errorf("outer: %w", errors.Join(secret, &nativeTerminationError{secret})), "native termination"},
-		{"precedence", errors.Join(&nativeTerminationError{secret}, fmt.Errorf("native pre-exec handshake: %w", secret)), "native pre-exec handshake"},
+		{"precedence", errors.Join(&nativeTerminationError{secret}, fmt.Errorf("outer: %w", errors.Join(ErrNativePreExec, exitErr, secret))), "native pre-exec handshake"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := NativeFailureCause(tc.err); got != tc.want {
@@ -1213,24 +1214,36 @@ func TestNativeFailureCause(t *testing.T) {
 		boundary := &nativeFixtureBoundary{verifyErr: secret}
 		var out, diagnostics bytes.Buffer
 		err := runNativeCommandWithBoundary(t.Context(), "/bin/sh", dir, nil, []string{"-c", "touch payload-ran"}, nil, &out, &diagnostics, process.StopVerified, func(context.Context) (nativeScopeBoundary, error) { return boundary, nil })
-		if err == nil || NativeFailureCause(err) != "native pre-exec handshake" {
+		if !errors.Is(err, ErrNativePreExec) || !errors.Is(err, secret) || NativeFailureCause(err) != "native pre-exec handshake" {
 			t.Fatalf("launch: %v", err)
 		}
 		if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
 			t.Fatal("payload executed")
 		}
-		// Optional private bridge to the validation package's runner regression.
 		if path := os.Getenv("SWARM_NATIVE_CAUSE_RESULT"); path != "" {
-			result := struct{ Error, Output, Cause string }{err.Error(), out.String() + diagnostics.String(), NativeFailureCause(err)}
-			data, marshalErr := json.Marshal(result)
-			if marshalErr != nil {
-				t.Fatal(marshalErr)
+			// The validation test reads this private fixture file. Only the
+			// launcher error supplies the cause and exit status.
+			result := struct {
+				PreExec  bool
+				ExitCode *int
+				Stdout   string
+				Stderr   string
+			}{
+				PreExec: errors.Is(err, ErrNativePreExec),
+				Stdout:  out.String(),
+				Stderr:  diagnostics.String(),
 			}
-			if len(data) > 16384 {
-				t.Fatal("oversized bridge")
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				code := exitErr.ExitCode()
+				result.ExitCode = &code
 			}
-			if writeErr := os.WriteFile(path, data, 0600); writeErr != nil {
-				t.Fatal(writeErr)
+			data, err := json.Marshal(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
 			}
 		}
 	})

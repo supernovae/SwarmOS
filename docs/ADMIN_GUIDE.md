@@ -78,7 +78,7 @@ Instead of waiting for uncoordinated PRs to land in your review queue, start the
 
 ### Option A: Turn an Idea into a Roadmap File, Parent Issue & Child WorkUnits (`--from`)
 
-Write a repo-local Markdown roadmap (`ROADMAP.md`) with a top-level `# <Roadmap Title>` and one `## <Task Title>` section per child task (each with `### Objective`, `### Constraints`, observable `### Acceptance Criteria` checkboxes, and optional `depends on: <earlier-step-number>`), then preview and publish the hierarchy:
+Write a repo-local Markdown roadmap (`ROADMAP.md`) with a top-level `# <Roadmap Title>` and one `## <Task Title>` section per child task (each with `### Objective`, `### Constraints`, observable `### Acceptance Criteria` checkboxes, and optional `depends on: <earlier-step-number>`), then preview and publish the hierarchy. To include expected file changes, add a `### Expected Writes` section with one `- path` bullet per file or directory. In YAML roadmaps, use the `expected_writes` list.
 
 ```bash
 # 1. Preview the Parent and Step 1..N child tasks and execution waves (no tracker changes)
@@ -101,6 +101,7 @@ swarm issue parent create --title "Q4 Reliability Roadmap" --body-file EPIC.md
 swarm issue create --parent 10 --title "Add circuit breaker" \
   --objective "Prevent cascading retries" \
   --constraint "No new external dependencies" \
+  --write-path internal/api/circuit_breaker.go \
   --acceptance "Unit tests cover open/half-open transitions"
 ```
 ### Option B: Scan, Import & Triage Open GitHub Issues (`--scan`)
@@ -124,7 +125,7 @@ Use `swarm repo plan --scan` to review parent completion and decide what to work
   - `swarm:draft` — Valid structured `WorkUnit` awaiting your `swarm issue approve <N>`.
   - `swarm:needs-scope` — Raw or `swarm:community` intake issue missing structured `Objective`, `Constraints`, or `Acceptance Criteria`. Passing `--normalize` with `--apply` converts the issue body into a structured `WorkUnit` draft (`swarm:draft`) for maintainer review.
   - `swarm:blocked` — Issue waiting on open `depends_on` prerequisites or touching `protected_paths` (`.github/workflows/**`, `.swarm/**`) without `allow_harness_changes: true`.
-  - If Issue `#12` and Issue `#15` both reference `internal/api/handler.go`, `swarm repo plan --scan` flags the overlap and places them into **sequential Execution Waves** (`Wave 1`, `Wave 2`) so two parallel agents never cause merge conflicts on the same file.
+  - If issues `#12` and `#15` both declare `internal/api/handler.go` under **Expected Writes**, `swarm repo plan --scan` flags the overlap and places them in separate execution waves. A shared reference in the objective leaves the comparison to the declarations. Issues without a declaration appear as unknown.
 - **Sorts open pull requests into lanes too** (competing, dependency updates, quiet, ready for review, in progress), noting which belong to a WorkUnit. See [Dependency updates without the noise](backlog.md#5-dependency-updates-without-the-noise) for taming Dependabot.
 - **Sorts the backlog into lanes** (stabilize first, probable duplicates, quiet for a while, ask the author, waiting, ready, needs a decision) so a large backlog reads as a short to-do list. See [Owning a Busy Repository](backlog.md) for the full walkthrough and `--stale-days`.
 - **Suggests dimensions for each issue** so you can see its size, uncertainty, and risk at a glance. See [Matching the plan to the work](WORKFLOWS.md#matching-the-plan-to-the-work). Raw issues with `uncertainty=unknown` get a suggested `human` plan gate in their normalized draft; `risk=urgent` takes precedence and suggests at least an `agent` gate. Maintainers review these drafts before approval.

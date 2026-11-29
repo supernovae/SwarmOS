@@ -151,26 +151,27 @@ func TestTouchpointOverlap(t *testing.T) {
 		score     int
 		issues    []int
 		paths     []string
+		unknown   []int
 	}{
-		{"same file", []string{"internal/lease/a.go"}, map[int][]string{7: {"internal/lease/a.go"}}, 1, []int{7}, []string{"internal/lease/a.go"}},
-		{"same go package", []string{"internal/lease/b.go"}, map[int][]string{7: {"internal/lease/a.go"}}, 1, []int{7}, []string{"internal/lease/b.go"}},
-		{"parent directory", []string{"internal/lease"}, map[int][]string{7: {"internal/lease/sub/a.go"}}, 1, []int{7}, []string{"internal/lease"}},
-		{"child of directory", []string{"docs/guide/intro.md"}, map[int][]string{7: {"docs"}}, 1, []int{7}, []string{"docs/guide/intro.md"}},
-		{"sibling directories", []string{"internal/lease/a.go"}, map[int][]string{7: {"internal/leasex/a.go", "internal/cli/a.go"}}, 0, nil, nil},
-		{"string prefix is not ancestry", []string{"internal/lease"}, map[int][]string{7: {"internal/leases"}}, 0, nil, nil},
-		{"same directory non-go files", []string{"docs/a.md"}, map[int][]string{7: {"docs/b.md"}}, 0, nil, nil},
-		{"subpackage is a different package", []string{"internal/lease/a.go"}, map[int][]string{7: {"internal/lease/sub/b.go"}}, 0, nil, nil},
-		{"duplicate paths count one issue", []string{"internal/lease/a.go", "internal/lease/a.go", "internal/lease/b.go"}, map[int][]string{7: {"internal/lease/a.go", "internal/lease/c.go"}}, 1, []int{7}, []string{"internal/lease/a.go", "internal/lease/b.go"}},
-		{"multiple issues", []string{"internal/lease/a.go"}, map[int][]string{9: {"internal/lease"}, 7: {"internal/lease/z.go"}, 8: {"docs/x.md"}}, 2, []int{7, 9}, []string{"internal/lease/a.go"}},
-		{"normalized separators", []string{"internal\\lease\\a.go"}, map[int][]string{7: {"internal/lease/./b.go"}}, 1, []int{7}, []string{"internal/lease/a.go"}},
-		{"empty candidate", nil, map[int][]string{7: {"internal/lease/a.go"}}, 0, nil, nil},
-		{"no in-flight work", []string{"internal/lease/a.go"}, nil, 0, nil, nil},
-		{"absolute and traversal rejected", []string{"/internal/lease/a.go", "../internal/lease/a.go", "."}, map[int][]string{7: {"internal/lease/a.go", "/internal/lease/b.go", ".."}}, 0, nil, nil},
+		{"same file", []string{"internal/lease/a.go"}, map[int][]string{7: {"internal/lease/a.go"}}, 1, []int{7}, []string{"internal/lease/a.go"}, nil},
+		{"same go package", []string{"internal/lease/b.go"}, map[int][]string{7: {"internal/lease/a.go"}}, 0, nil, nil, nil},
+		{"parent directory", []string{"internal/lease"}, map[int][]string{7: {"internal/lease/sub/a.go"}}, 1, []int{7}, []string{"internal/lease"}, nil},
+		{"child of directory", []string{"docs/guide/intro.md"}, map[int][]string{7: {"docs"}}, 1, []int{7}, []string{"docs/guide/intro.md"}, nil},
+		{"sibling directories", []string{"internal/lease/a.go"}, map[int][]string{7: {"internal/leasex/a.go", "internal/cli/a.go"}}, 0, nil, nil, nil},
+		{"string prefix is not ancestry", []string{"internal/lease"}, map[int][]string{7: {"internal/leases"}}, 0, nil, nil, nil},
+		{"same directory non-go files", []string{"docs/a.md"}, map[int][]string{7: {"docs/b.md"}}, 0, nil, nil, nil},
+		{"subpackage is a different package", []string{"internal/lease/a.go"}, map[int][]string{7: {"internal/lease/sub/b.go"}}, 0, nil, nil, nil},
+		{"duplicate paths count one issue", []string{"internal/lease/a.go", "internal/lease/a.go", "internal/lease/b.go"}, map[int][]string{7: {"internal/lease/a.go", "internal/lease/c.go"}}, 1, []int{7}, []string{"internal/lease/a.go"}, nil},
+		{"multiple issues", []string{"internal/lease/a.go"}, map[int][]string{9: {"internal/lease"}, 7: {"internal/lease/a.go"}, 8: {"docs/x.md"}}, 2, []int{7, 9}, []string{"internal/lease/a.go"}, nil},
+		{"empty candidate", nil, map[int][]string{7: {"internal/lease/a.go"}}, 0, nil, nil, []int{7}},
+		{"known and unknown peers", []string{"docs/a.md"}, map[int][]string{9: nil, 7: {"docs"}, 8: {}}, 1, []int{7}, []string{"docs/a.md"}, []int{8, 9}},
+		{"both unknown", nil, map[int][]string{7: nil}, 0, nil, nil, []int{7}},
+		{"no in-flight work", []string{"internal/lease/a.go"}, nil, 0, nil, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got := AssessTouchpointOverlap(tc.candidate, tc.inFlight)
-			if got.Score != tc.score || !slices.Equal(got.Issues, tc.issues) || !slices.Equal(got.Paths, tc.paths) {
+			if got.Score != tc.score || !slices.Equal(got.Issues, tc.issues) || !slices.Equal(got.Paths, tc.paths) || !slices.Equal(got.UnknownWith, tc.unknown) || got.WritesKnown != (len(tc.candidate) > 0) {
 				t.Fatalf("got %+v, want score %d issues %v paths %v", got, tc.score, tc.issues, tc.paths)
 			}
 		})

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -566,5 +567,93 @@ func checkIssueCreateGitHubLabels(t *testing.T, ready, denied bool) {
 				t.Fatal("labels changed before authorization")
 			}
 		}
+	}
+}
+
+func TestIssueExpectedWritesCreateAndEdit(t *testing.T) {
+	for _, backend := range []string{"local", "github"} {
+		t.Run(backend, func(t *testing.T) {
+			f := newCLIFixture(t)
+			var tr tracker.Tracker = f.tracker
+			var fake *fakeGitHubIssues
+			if backend == "github" {
+				addTestOrigin(t, f)
+				fake, tr = newFakeGitHubTracker(t)
+			}
+			ctx := t.Context()
+			create := []string{"create", "--title", "Build catalog", "--objective", "Add the catalog", "--acceptance", "Catalog checks pass"}
+			for _, extra := range [][]string{
+				{"--write-path", "../escape"},
+				{"--write-path="},
+				{"--write-path", "a.go", "--write-path="},
+				{"--objective", "Add the catalog\n### Expected Writes\n- injected.go"},
+			} {
+				if out, err := runIssueCmd(f, tr, append(slices.Clone(create), extra...)...); err == nil {
+					t.Fatalf("accepted invalid create %v: %s", extra, out)
+				}
+			}
+			if fake != nil && len(fake.requests) != 0 {
+				t.Fatalf("invalid create contacted GitHub: %v", fake.requests)
+			}
+			issues, err := tr.ListIssues(ctx, tracker.IssueFilter{State: "open"})
+			if err != nil || len(issues) != 0 {
+				t.Fatalf("invalid create published issues: %+v, %v", issues, err)
+			}
+			run := func(args ...string) string {
+				t.Helper()
+				out, err := runIssueCmd(f, tr, args...)
+				if err != nil {
+					t.Fatalf("%v: %s (%v)", args, out, err)
+				}
+				return out
+			}
+			writes := []string{"internal/catalog/future.go", "docs"}
+			run(append(slices.Clone(create), "--write-path", writes[0], "--write-path", writes[1])...)
+			check := func(want []string) *tracker.Issue {
+				t.Helper()
+				issue, err := tr.GetIssue(ctx, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wu, err := contract.ParseWorkUnitFromIssue(1, issue.Title, issue.Body)
+				if err != nil || !slices.Equal(wu.ExpectedWrites, want) {
+					t.Fatalf("stored writes: %+v, %v", wu, err)
+				}
+				return issue
+			}
+			before := check(writes)
+			if backend == "github" {
+				// GitHub edit with approval is exercised against a real local
+				// ledger in TestIssueEditBackendGitHub.
+				return
+			}
+			run("approve", "1")
+			approved := f.state(t, 1)
+			preview := run("edit", "1", "--write-path", "replacement.go", "--dry-run", "--json")
+			var change issueEditPreview
+			if err := json.Unmarshal([]byte(preview), &change); err != nil || !change.DigestChanged || check(writes).Body != before.Body {
+				t.Fatalf("incorrect dry run: %s", preview)
+			}
+			if out, err := runIssueCmd(f, tr, "edit", "1", "--write-path", "/escape"); err == nil || !strings.Contains(out, "expected_writes") {
+				t.Fatalf("invalid edit: %s, %v", out, err)
+			}
+			if current := check(writes); current.Body != before.Body || !slices.Contains(current.Labels, "swarm:ready") {
+				t.Fatal("invalid edit changed the issue")
+			}
+			run("edit", "1", "--write-path", "replacement.go")
+			if current := check([]string{"replacement.go"}); slices.Contains(current.Labels, "swarm:ready") || !slices.Contains(current.Labels, "swarm:draft") {
+				t.Fatalf("edited issue stayed ready: %v", current.Labels)
+			}
+			if f.state(t, 1).TaskDigest != approved.TaskDigest {
+				t.Fatal("edit changed the approved task digest")
+			}
+			run("approve", "1")
+			if f.state(t, 1).TaskDigest == approved.TaskDigest {
+				t.Fatal("approval did not bind to the new declaration")
+			}
+			run("edit", "1", "--write-path=")
+			check(nil)
+			run("lint", "1")
+		})
 	}
 }

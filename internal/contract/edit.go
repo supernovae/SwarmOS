@@ -10,11 +10,11 @@ import (
 
 // WorkUnitEdit distinguishes omitted fields from explicitly empty replacements.
 type WorkUnitEdit struct {
-	Size, Uncertainty, Risk          *string
-	Title, Objective, Workflow, Gate *string
-	Constraints, Acceptance          *[]string
-	DependsOn                        *[]int
-	AllowHarnessChanges              *bool
+	Size, Uncertainty, Risk                 *string
+	Title, Objective, Workflow, Gate        *string
+	Constraints, Acceptance, ExpectedWrites *[]string
+	DependsOn                               *[]int
+	AllowHarnessChanges                     *bool
 }
 
 type editSpan struct {
@@ -48,6 +48,12 @@ func EditWorkUnitIssue(number int, title, body string, edit WorkUnitEdit) (strin
 	}
 	if edit.Acceptance != nil {
 		fields["acceptance"] = *edit.Acceptance
+	}
+	if edit.ExpectedWrites != nil {
+		if err := ValidateExpectedWrites(*edit.ExpectedWrites); err != nil {
+			return newTitle, body, err
+		}
+		fields["expected_writes"] = *edit.ExpectedWrites
 	}
 	if edit.DependsOn != nil {
 		fields["depends_on"] = *edit.DependsOn
@@ -106,6 +112,9 @@ func EditWorkUnitIssue(number int, title, body string, edit WorkUnitEdit) (strin
 		if edit.Acceptance != nil {
 			expected.Acceptance = *edit.Acceptance
 		}
+		if edit.ExpectedWrites != nil {
+			expected.ExpectedWrites = *edit.ExpectedWrites
+		}
 		if edit.DependsOn != nil {
 			expected.DependsOn = *edit.DependsOn
 		}
@@ -155,6 +164,8 @@ func sectionKey(header string) string {
 		return "workflow"
 	case "plan gate", "plan review gate", "gate":
 		return "gate"
+	case "expected writes":
+		return "expected_writes"
 	case "depends on", "dependencies":
 		return "depends_on"
 	case "allow harness changes":
@@ -196,10 +207,10 @@ func editMarkdown(body string, fields map[string]any) (string, error) {
 	if strings.Contains(body, "\r\n") {
 		newline = "\r\n"
 	}
-	names := map[string]string{"size": "Size", "uncertainty": "Uncertainty", "risk": "Risk", "objective": "Objective", "constraints": "Constraints", "acceptance": "Acceptance Criteria", "workflow": "Workflow", "gate": "Plan Gate", "depends_on": "Depends On", "allow_harness_changes": "Allow Harness Changes"}
+	names := map[string]string{"size": "Size", "uncertainty": "Uncertainty", "risk": "Risk", "objective": "Objective", "constraints": "Constraints", "acceptance": "Acceptance Criteria", "workflow": "Workflow", "gate": "Plan Gate", "depends_on": "Depends On", "expected_writes": "Expected Writes", "allow_harness_changes": "Allow Harness Changes"}
 	var spans []editSpan
 	var additions strings.Builder
-	for _, key := range []string{"size", "uncertainty", "risk", "objective", "constraints", "acceptance", "workflow", "gate", "depends_on", "allow_harness_changes"} {
+	for _, key := range []string{"size", "uncertainty", "risk", "objective", "constraints", "acceptance", "workflow", "gate", "depends_on", "expected_writes", "allow_harness_changes"} {
 		value, ok := fields[key]
 		if !ok {
 			continue
@@ -223,6 +234,8 @@ func editMarkdown(body string, fields map[string]any) (string, error) {
 			fragment.Workflow = value.(string)
 		case "gate":
 			fragment.Gate = GateMode(value.(string))
+		case "expected_writes":
+			fragment.ExpectedWrites = value.([]string)
 		case "depends_on":
 			fragment.DependsOn = value.([]int)
 		case "allow_harness_changes":
@@ -265,7 +278,7 @@ func editMarkdown(body string, fields map[string]any) (string, error) {
 			if s.end == len(body) {
 				separator = ""
 			}
-			if (key == "size" || key == "uncertainty" || key == "risk") && value.(string) == "" {
+			if (key == "expected_writes" && len(fragment.ExpectedWrites) == 0) || (key == "size" || key == "uncertainty" || key == "risk") && value.(string) == "" {
 				spans = append(spans, editSpan{s.headerStart, s.end, ""})
 			} else {
 				spans = append(spans, editSpan{s.start, s.end, newline + content + separator})
@@ -389,7 +402,11 @@ func editableWorkUnit(number int, title, body string) (*WorkUnit, error) {
 		}
 		wu = &raw
 	} else {
-		wu, _ = parseMarkdownSections(clean)
+		var err error
+		wu, err = parseMarkdownSections(clean)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if wu == nil {
 		return nil, fmt.Errorf("issue does not contain editable WorkUnit sections")

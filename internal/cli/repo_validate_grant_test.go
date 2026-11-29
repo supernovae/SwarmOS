@@ -266,3 +266,27 @@ func TestRepoValidateGrantFileRechecked(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIRepoValidateExpectedWrites(t *testing.T) {
+	f := newCLIFixture(t)
+	const protected = ".swarm/validation/required-checks.yaml"
+	f.must(t, "issue", "create", "--title", "Review checks", "--objective", "Document the validation checks", "--acceptance", "Validation is explained", "--gate", "agent", "--write-path", protected)
+	f.must(t, "issue", "approve", "1")
+	f.must(t, "issue", "work", "1", "--agent", "mock", "--progress=false")
+	base := f.state(t, 1).BaseSHA
+	path := filepath.Join(f.root, protected)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, []byte("\n# candidate edit\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, f.root, "add", protected)
+	gitRun(t, f.root, "commit", "-qm", "Change a protected file")
+	out, err := f.run("repo", "validate", "--base", base, "--issue", "1", "--pr", "1")
+	if err == nil || !strings.Contains(err.Error(), "protected path") ||
+		!strings.Contains(out, "approved WorkUnit does not set allow_harness_changes") {
+		t.Fatalf("write hint was not independently denied: %v\n%s", err, out)
+	}
+}

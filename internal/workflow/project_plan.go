@@ -52,6 +52,9 @@ type IssueSenseItem struct {
 	Gate                contract.GateMode `yaml:"gate" json:"gate"`
 	DependsOn           []int             `yaml:"depends_on,omitempty" json:"depends_on,omitempty"`
 	Touchpoints         []string          `yaml:"touchpoints,omitempty" json:"touchpoints,omitempty"`
+	ExpectedWrites      []string          `yaml:"expected_writes,omitempty" json:"expected_writes,omitempty"`
+	WritesKnown         bool              `yaml:"writes_known" json:"writes_known"`
+	UnknownWith         []int             `yaml:"unknown_with,omitempty" json:"unknown_with,omitempty"`
 	OverlapsWith        []int             `yaml:"overlaps_with,omitempty" json:"overlaps_with,omitempty"`
 	GoalAlignment       string            `yaml:"goal_alignment" json:"goal_alignment"` // "PASS", "NEEDS_SCOPE", "RISK_FLAGGED"
 	SafetyNotes         []string          `yaml:"safety_notes,omitempty" json:"safety_notes,omitempty"`
@@ -130,27 +133,28 @@ type parentRollup struct {
 }
 
 type ProjectPlanReport struct {
-	ParentRollups   []parentRollup      `yaml:"parent_rollups,omitempty" json:"parent_rollups,omitempty"`
-	Warnings        []string            `yaml:"warnings,omitempty" json:"warnings,omitempty"`
-	Mode            string              `yaml:"mode" json:"mode"` // "from-plan" or "backlog-scan"
-	BaseSHA         string              `yaml:"base_sha" json:"base_sha"`
-	PolicyDigest    string              `yaml:"policy_digest" json:"policy_digest"`
-	GoalsDigest     string              `yaml:"goals_digest" json:"goals_digest"`
-	ParentIssue     *tracker.Issue      `yaml:"parent_issue,omitempty" json:"parent_issue,omitempty"`
-	ParentCreated   bool                `yaml:"parent_created" json:"parent_created"`
-	EpicIssue       *tracker.Issue      `yaml:"epic_issue,omitempty" json:"epic_issue,omitempty"`
-	EpicCreated     bool                `yaml:"epic_created" json:"epic_created"`
-	ProposedUnits   []contract.WorkUnit `yaml:"proposed_units,omitempty" json:"proposed_units,omitempty"`
-	CreatedIssues   []*tracker.Issue    `yaml:"created_issues,omitempty" json:"created_issues,omitempty"`
-	ExistingIssues  []*tracker.Issue    `yaml:"existing_issues,omitempty" json:"existing_issues,omitempty"`
-	LeftoverIssues  []*tracker.Issue    `yaml:"leftover_issues,omitempty" json:"leftover_issues,omitempty"`
-	BacklogItems    []IssueSenseItem    `yaml:"backlog_items,omitempty" json:"backlog_items,omitempty"`
-	ExecutionWaves  [][]int             `yaml:"execution_waves,omitempty" json:"execution_waves,omitempty"`
-	Lanes           []BacklogLane       `yaml:"lanes,omitempty" json:"lanes,omitempty"`
-	PullRequests    []PRSenseItem       `yaml:"pull_requests,omitempty" json:"pull_requests,omitempty"`
-	PRLanes         []BacklogLane       `yaml:"pr_lanes,omitempty" json:"pr_lanes,omitempty"`
-	PRScanError     string              `yaml:"pr_scan_error,omitempty" json:"pr_scan_error,omitempty"`
-	SummaryMarkdown string              `yaml:"summary_markdown" json:"summary_markdown"`
+	ParentRollups   []parentRollup            `yaml:"parent_rollups,omitempty" json:"parent_rollups,omitempty"`
+	Warnings        []string                  `yaml:"warnings,omitempty" json:"warnings,omitempty"`
+	Mode            string                    `yaml:"mode" json:"mode"` // "from-plan" or "backlog-scan"
+	BaseSHA         string                    `yaml:"base_sha" json:"base_sha"`
+	PolicyDigest    string                    `yaml:"policy_digest" json:"policy_digest"`
+	GoalsDigest     string                    `yaml:"goals_digest" json:"goals_digest"`
+	ParentIssue     *tracker.Issue            `yaml:"parent_issue,omitempty" json:"parent_issue,omitempty"`
+	ParentCreated   bool                      `yaml:"parent_created" json:"parent_created"`
+	EpicIssue       *tracker.Issue            `yaml:"epic_issue,omitempty" json:"epic_issue,omitempty"`
+	EpicCreated     bool                      `yaml:"epic_created" json:"epic_created"`
+	ProposedUnits   []contract.WorkUnit       `yaml:"proposed_units,omitempty" json:"proposed_units,omitempty"`
+	CreatedIssues   []*tracker.Issue          `yaml:"created_issues,omitempty" json:"created_issues,omitempty"`
+	ExistingIssues  []*tracker.Issue          `yaml:"existing_issues,omitempty" json:"existing_issues,omitempty"`
+	LeftoverIssues  []*tracker.Issue          `yaml:"leftover_issues,omitempty" json:"leftover_issues,omitempty"`
+	BacklogItems    []IssueSenseItem          `yaml:"backlog_items,omitempty" json:"backlog_items,omitempty"`
+	WriteOverlaps   map[int]TouchpointOverlap `yaml:"write_overlaps,omitempty" json:"write_overlaps,omitempty"`
+	ExecutionWaves  [][]int                   `yaml:"execution_waves,omitempty" json:"execution_waves,omitempty"`
+	Lanes           []BacklogLane             `yaml:"lanes,omitempty" json:"lanes,omitempty"`
+	PullRequests    []PRSenseItem             `yaml:"pull_requests,omitempty" json:"pull_requests,omitempty"`
+	PRLanes         []BacklogLane             `yaml:"pr_lanes,omitempty" json:"pr_lanes,omitempty"`
+	PRScanError     string                    `yaml:"pr_scan_error,omitempty" json:"pr_scan_error,omitempty"`
+	SummaryMarkdown string                    `yaml:"summary_markdown" json:"summary_markdown"`
 
 	// UnscheduledIssues contains cycle members and issues waiting on them.
 	UnscheduledIssues []int `yaml:"unscheduled_issues,omitempty" json:"unscheduled_issues,omitempty"`
@@ -273,13 +277,13 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 				num = i + 1
 			}
 			waveItems = append(waveItems, IssueSenseItem{
-				IssueNumber: num,
-				Title:       u.Title,
-				DependsOn:   u.DependsOn,
-				Touchpoints: extractTouchpoints(absRoot, u.Title+"\n"+u.Objective+"\n"+strings.Join(u.Acceptance, "\n")),
+				IssueNumber:    num,
+				Title:          u.Title,
+				DependsOn:      u.DependsOn,
+				ExpectedWrites: u.ExpectedWrites,
 			})
 		}
-		populateOverlaps(waveItems)
+		report.WriteOverlaps = populateOverlaps(waveItems)
 		report.ExecutionWaves, report.UnscheduledIssues = computeExecutionWaves(waveItems)
 		report.SummaryMarkdown = renderFromPlanMarkdown(report, epicTitle, opts.Apply, opts.Ready)
 		return report, e.publishProjectPlan(ctx, opts, report)
@@ -345,6 +349,7 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 			}
 		} else {
 			item.ValidWorkUnit = true
+			item.ExpectedWrites = wu.ExpectedWrites
 			item.Workflow = wu.Workflow
 			item.Gate = wu.Gate
 			item.DependsOn = wu.DependsOn
@@ -354,7 +359,7 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 				item.Approved = true
 			}
 			item.GoalAlignment = "PASS"
-			if touchesProtectedPath(tps, valSpec) && !wu.AllowHarnessChanges {
+			if touchesProtectedPath(append(slices.Clone(tps), wu.ExpectedWrites...), valSpec) && !wu.AllowHarnessChanges {
 				item.GoalAlignment = "RISK_FLAGGED"
 				item.SafetyNotes = append(item.SafetyNotes, "Touches protected harness or CI paths without allow_harness_changes: true")
 			}
@@ -389,7 +394,7 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 			for _, ov := range items[i].OverlapsWith {
 				refs = append(refs, fmt.Sprintf("#%d", ov))
 			}
-			items[i].SafetyNotes = append(items[i].SafetyNotes, fmt.Sprintf("Overlapping touchpoints with %s (schedule in sequential execution waves)", strings.Join(refs, ", ")))
+			items[i].SafetyNotes = append(items[i].SafetyNotes, fmt.Sprintf("Overlapping expected writes with %s (schedule in sequential execution waves)", strings.Join(refs, ", ")))
 		}
 	}
 
@@ -811,6 +816,9 @@ func (e *Engine) parseOrSynthesizeRoadmap(ctx context.Context, root, absSource, 
 		strings.HasPrefix(trimmedRaw, "tasks:") ||
 		strings.HasPrefix(trimmedRaw, "subtasks:")
 	if looksLikeYAML {
+		if err := rejectNullRoadmapWrites(raw); err != nil {
+			return nil, fmt.Errorf("parse YAML roadmap %s: %w", displayPath, err)
+		}
 		var list []contract.WorkUnit
 		listErr := yaml.Unmarshal([]byte(raw), &list)
 		if listErr == nil && len(list) > 0 && (list[0].Title != "" || list[0].Objective != "" || list[0].ID != "") {
@@ -909,6 +917,50 @@ func normalizeProposedUnits(units []contract.WorkUnit, defaultConstraints []stri
 	return out
 }
 
+// Check the YAML nodes before decoding, which treats null and omitted slices alike.
+func rejectNullRoadmapWrites(raw string) error {
+	var root yaml.Node
+	if err := yaml.Unmarshal([]byte(raw), &root); err != nil {
+		// Let the existing roadmap parser handle malformed YAML and Markdown fallback.
+		return nil
+	}
+
+	visited := make(map[*yaml.Node]bool)
+	var check func(*yaml.Node) error
+	check = func(node *yaml.Node) error {
+		if visited[node] {
+			return nil
+		}
+		visited[node] = true
+		switch node.Kind {
+		case yaml.DocumentNode, yaml.SequenceNode:
+			for _, child := range node.Content {
+				if err := check(child); err != nil {
+					return err
+				}
+			}
+		case yaml.AliasNode:
+			return check(node.Alias)
+		case yaml.MappingNode:
+			for i := 0; i < len(node.Content); i += 2 {
+				key, value := node.Content[i], node.Content[i+1]
+				switch key.Value {
+				case "expected_writes":
+					if value.ShortTag() == "!!null" {
+						return fmt.Errorf("expected_writes must be a list, got null at line %d", value.Line)
+					}
+				case "work_units", "tasks", "subtasks", "<<":
+					if err := check(value); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+	return check(&root)
+}
+
 var positiveDepTokenRegex = regexp.MustCompile(`^#?([1-9]\d*)$`)
 
 func parseRoadmapDepTokens(rawVal string, allowEmpty bool) ([]int, error) {
@@ -957,6 +1009,8 @@ func parseRoadmapDepTokens(rawVal string, allowEmpty bool) ([]int, error) {
 	return deps, nil
 }
 
+var roadmapYAMLFence = regexp.MustCompile("(?m)^[ \t]*```yaml[ \t]*\n([\\s\\S]*?)^[ \t]*```[ \t]*$")
+
 func parseMarkdownRoadmap(raw, sourcePath string, defaultConstraints []string, defaultGate contract.GateMode) ([]contract.WorkUnit, error) {
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 	type section struct {
@@ -994,7 +1048,7 @@ func parseMarkdownRoadmap(raw, sourcePath string, defaultConstraints []string, d
 		stepNum := idx + 1
 		var strippedLines []string
 		var preExtractedDeps []int
-		inDepsSection := false
+		inDepsSection, inWritesSection := false, false
 
 		for _, l := range sec.lines {
 			t := strings.TrimSpace(l)
@@ -1002,10 +1056,11 @@ func parseMarkdownRoadmap(raw, sourcePath string, defaultConstraints []string, d
 			if strings.HasPrefix(lower, "### ") {
 				hdr := strings.TrimSpace(strings.TrimPrefix(lower, "### "))
 				inDepsSection = hdr == "depends on" || hdr == "dependencies"
+				inWritesSection = hdr == "expected writes"
 				strippedLines = append(strippedLines, l)
 				continue
 			}
-			if strings.HasPrefix(lower, "depends on:") || strings.HasPrefix(lower, "depends_on:") {
+			if !inWritesSection && (strings.HasPrefix(lower, "depends on:") || strings.HasPrefix(lower, "depends_on:")) {
 				val := strings.TrimSpace(t[len("depends on:"):])
 				parsedDeps, err := parseRoadmapDepTokens(val, false)
 				if err != nil {
@@ -1025,8 +1080,21 @@ func parseMarkdownRoadmap(raw, sourcePath string, defaultConstraints []string, d
 			strippedLines = append(strippedLines, l)
 		}
 
-		body := strings.TrimSpace(strings.Join(strippedLines, "\n"))
-		if wu, err := contract.ParseWorkUnitFromIssue(stepNum, sec.title, body); err == nil && wu != nil {
+		body := strings.Join(strippedLines, "\n")
+		for _, fence := range roadmapYAMLFence.FindAllStringSubmatch(body, -1) {
+			if err := rejectNullRoadmapWrites(fence[1]); err != nil {
+				return nil, fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, sec.title, err)
+			}
+		}
+		writes, err := contract.ParseMarkdownExpectedWrites(body)
+		if err != nil {
+			return nil, fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, sec.title, err)
+		}
+		wu, structuredErr := contract.ParseWorkUnitFromIssue(stepNum, sec.title, body)
+		if structuredErr == nil {
+			if len(writes) > 0 && !slices.Equal(writes, wu.ExpectedWrites) {
+				return nil, fmt.Errorf("%s step %d (%s): ambiguous Expected Writes declaration", sourcePath, stepNum, sec.title)
+			}
 			wu.IssueNumber = 0
 			wu.ParentIssue = 0
 			wu.Title = sec.title
@@ -1038,6 +1106,9 @@ func parseMarkdownRoadmap(raw, sourcePath string, defaultConstraints []string, d
 			continue
 		}
 
+		if strings.Contains(body, "```yaml") && strings.Contains(body, "expected_writes") {
+			return nil, fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, sec.title, structuredErr)
+		}
 		var objectiveParts []string
 		var constraints []string
 		var acceptance []string
@@ -1053,6 +1124,11 @@ func parseMarkdownRoadmap(raw, sourcePath string, defaultConstraints []string, d
 			}
 			lower := strings.ToLower(t)
 			switch {
+			case strings.HasPrefix(lower, "### ") && strings.TrimSpace(strings.TrimPrefix(lower, "### ")) == "expected writes":
+				mode = "expected_writes"
+				continue
+			case mode == "expected_writes" && !strings.HasPrefix(lower, "### "):
+				continue
 			case strings.HasPrefix(lower, "### objective") || strings.HasPrefix(lower, "**objective**"):
 				mode = "objective"
 				continue
@@ -1083,6 +1159,8 @@ func parseMarkdownRoadmap(raw, sourcePath string, defaultConstraints []string, d
 					gate = g
 				}
 				continue
+			case mode == "expected_writes":
+				mode = ""
 			}
 
 			isBullet := strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ")
@@ -1141,14 +1219,15 @@ func parseMarkdownRoadmap(raw, sourcePath string, defaultConstraints []string, d
 			obj = sec.title
 		}
 		units = append(units, contract.WorkUnit{
-			ID:          "PLAN-" + workspace.Slugify(sec.title),
-			Title:       sec.title,
-			Objective:   obj,
-			Constraints: constraints,
-			Acceptance:  acceptance,
-			Workflow:    workflowName,
-			Gate:        gate,
-			DependsOn:   dependsOn,
+			ID:             "PLAN-" + workspace.Slugify(sec.title),
+			Title:          sec.title,
+			Objective:      obj,
+			Constraints:    constraints,
+			Acceptance:     acceptance,
+			Workflow:       workflowName,
+			Gate:           gate,
+			DependsOn:      dependsOn,
+			ExpectedWrites: writes,
 		})
 	}
 
@@ -1183,6 +1262,9 @@ func validateRoadmapUnits(sourcePath string, units []contract.WorkUnit) error {
 			return fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, u.Title, err)
 		}
 		if err := contract.ValidateWorkUnit(u); err != nil {
+			return fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, u.Title, err)
+		}
+		if _, err := contract.FormatIssueMarkdownWithWriteCheck(u); err != nil {
 			return fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, u.Title, err)
 		}
 
@@ -1632,7 +1714,11 @@ func (e *Engine) applyRoadmapEpicAndChildren(
 			continue
 		}
 
-		formattedBody := strings.TrimSuffix(contract.FormatIssueMarkdown(u), "\n")
+		formattedBody, err := contract.FormatIssueMarkdownWithWriteCheck(u)
+		if err != nil {
+			return fmt.Errorf("format child step %d (%s): %w", stepNum, u.Title, err)
+		}
+		formattedBody = strings.TrimSuffix(formattedBody, "\n")
 		bodyHash := sha256Hex(formattedBody)
 		childMarker := fmt.Sprintf("<!-- swarm:project-plan:v1 source=%s key=%s input=%s body=%s -->", sourceHash, keyHash, inputHash, bodyHash)
 		fullChildBody := formattedBody + "\n" + childMarker
@@ -1798,31 +1884,23 @@ func touchesProtectedPath(touchpoints []string, spec *contract.ValidationSpec) b
 	return false
 }
 
-func populateOverlaps(items []IssueSenseItem) {
+func populateOverlaps(items []IssueSenseItem) map[int]TouchpointOverlap {
+	writes := make(map[int][]string, len(items))
+	for _, item := range items {
+		writes[item.IssueNumber] = item.ExpectedWrites
+	}
+	overlaps := make(map[int]TouchpointOverlap, len(items))
 	for i := range items {
-		var overlaps []int
-		for j := range items {
-			if i == j {
-				continue
-			}
-			if sharesTouchpoint(items[i].Touchpoints, items[j].Touchpoints) {
-				overlaps = append(overlaps, items[j].IssueNumber)
-			}
-		}
-		sort.Ints(overlaps)
-		items[i].OverlapsWith = overlaps
+		item := &items[i]
+		delete(writes, item.IssueNumber)
+		overlap := AssessTouchpointOverlap(item.ExpectedWrites, writes)
+		writes[item.IssueNumber] = item.ExpectedWrites
+		item.OverlapsWith = overlap.Issues
+		item.WritesKnown = overlap.WritesKnown
+		item.UnknownWith = overlap.UnknownWith
+		overlaps[item.IssueNumber] = overlap
 	}
-}
-
-func sharesTouchpoint(a, b []string) bool {
-	for _, x := range a {
-		for _, y := range b {
-			if x == y || strings.HasPrefix(x, y+"/") || strings.HasPrefix(y, x+"/") {
-				return true
-			}
-		}
-	}
-	return false
+	return overlaps
 }
 
 // Only prerequisites inside this report participate in its relative ordering.
@@ -1910,8 +1988,8 @@ func renderFromPlanMarkdown(report *ProjectPlanReport, epicTitle string, applied
 		existingByNum[iss.Number] = iss
 	}
 
-	sb.WriteString("| Issue / Step | Title | Workflow | Gate | Depends On | Status |\n")
-	sb.WriteString("| :--- | :--- | :--- | :--- | :--- | :--- |\n")
+	sb.WriteString("| Issue / Step | Title | Workflow | Gate | Depends On | Expected Writes | Write Overlap | Status |\n")
+	sb.WriteString("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n")
 	for idx, u := range report.ProposedUnits {
 		deps := "-"
 		if len(u.DependsOn) > 0 {
@@ -1939,8 +2017,14 @@ func renderFromPlanMarkdown(report *ProjectPlanReport, epicTitle string, applied
 				status = fmt.Sprintf("reused (`%s`, %s)", iss.State, iss.HTMLURL)
 			}
 		}
-		sb.WriteString(fmt.Sprintf("| %s | %s | `%s` | `%s` | %s | %s |\n",
-			stepLabel, u.Title, u.Workflow, u.Gate, deps, status))
+		num := u.IssueNumber
+		if !applied {
+			num = idx + 1
+		}
+		overlap := report.WriteOverlaps[num]
+		sb.WriteString(fmt.Sprintf("| %s | %s | `%s` | `%s` | %s | %s | %s | %s |\n",
+			stepLabel, u.Title, u.Workflow, u.Gate, deps, renderExpectedWrites(u.ExpectedWrites),
+			renderWriteOverlap(overlap.Issues, overlap.UnknownWith, !applied), status))
 	}
 
 	if len(report.LeftoverIssues) > 0 {
@@ -2029,22 +2113,15 @@ func renderBacklogScanMarkdown(report *ProjectPlanReport, applied, normalized bo
 	if len(report.Lanes) > 0 {
 		sb.WriteString("\n#### All Open Issues\n")
 	}
-	sb.WriteString("\n| Issue | Recommended Label | Suggested dimensions | Goal Alignment | Touchpoints | Overlaps | Depends On | Next Action |\n")
-	sb.WriteString("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n")
+	sb.WriteString("\n| Issue | Recommended Label | Suggested dimensions | Goal Alignment | Touchpoints | Expected Writes | Write Overlap | Depends On | Next Action |\n")
+	sb.WriteString("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n")
 
 	for _, it := range report.BacklogItems {
 		tps := "-"
 		if len(it.Touchpoints) > 0 {
 			tps = "`" + strings.Join(it.Touchpoints, "`, `") + "`"
 		}
-		ovs := "-"
-		if len(it.OverlapsWith) > 0 {
-			var parts []string
-			for _, o := range it.OverlapsWith {
-				parts = append(parts, fmt.Sprintf("#%d", o))
-			}
-			ovs = strings.Join(parts, ", ")
-		}
+
 		deps := "-"
 		if len(it.DependsOn) > 0 {
 			var parts []string
@@ -2067,12 +2144,44 @@ func renderBacklogScanMarkdown(report *ProjectPlanReport, applied, normalized bo
 		if note := dimensionNextStep(it.SuggestedDimensions); note != "" && nextAction != "" {
 			nextAction += " (" + note + ")"
 		}
-		sb.WriteString(fmt.Sprintf("| `#%d` %s | `%s` | %s | `%s` | %s | %s | %s | %s |\n",
-			it.IssueNumber, it.Title, it.RecommendedLabel, it.SuggestedDimensions.String(), it.GoalAlignment, tps, ovs, deps, nextAction))
+		sb.WriteString(fmt.Sprintf("| `#%d` %s | `%s` | %s | `%s` | %s | %s | %s | %s | %s |\n",
+			it.IssueNumber, it.Title, it.RecommendedLabel, it.SuggestedDimensions.String(), it.GoalAlignment, tps, renderExpectedWrites(it.ExpectedWrites), renderWriteOverlap(it.OverlapsWith, it.UnknownWith, false), deps, nextAction))
 	}
 
 	renderWavesSection(&sb, report, false)
 	return sb.String()
+}
+
+func renderExpectedWrites(writes []string) string {
+	if len(writes) == 0 {
+		return "unknown"
+	}
+	return "`" + strings.Join(writes, "`, `") + "`"
+}
+
+func renderWriteOverlap(confirmed, unknown []int, steps bool) string {
+	prefix := "#"
+	if steps {
+		prefix = "Step "
+	}
+	refs := func(numbers []int) string {
+		parts := make([]string, 0, len(numbers))
+		for _, num := range numbers {
+			parts = append(parts, fmt.Sprintf("%s%d", prefix, num))
+		}
+		return strings.Join(parts, ", ")
+	}
+	var parts []string
+	if len(confirmed) > 0 {
+		parts = append(parts, refs(confirmed))
+	}
+	if len(unknown) > 0 {
+		parts = append(parts, "unknown with "+refs(unknown))
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, "<br>")
 }
 
 func renderWavesSection(sb *strings.Builder, report *ProjectPlanReport, useStepPrefix bool) {

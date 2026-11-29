@@ -25,23 +25,24 @@ const (
 )
 
 type WorkUnit struct {
-	BaseBranch           string     `yaml:"base_branch,omitempty" json:"base_branch,omitempty"`
-	ID                   string     `yaml:"id" json:"id"`
-	IssueNumber          int        `yaml:"issue_number,omitempty" json:"issue_number,omitempty"`
-	ParentIssue          int        `yaml:"parent_issue,omitempty" json:"parent_issue,omitempty"`
-	DependsOn            []int      `yaml:"depends_on,omitempty" json:"depends_on,omitempty"`
-	RequiredCapabilities []string   `yaml:"required_capabilities,omitempty" json:"required_capabilities,omitempty"`
-	Title                string     `yaml:"title,omitempty" json:"title,omitempty"`
-	Objective            string     `yaml:"objective" json:"objective"`
-	Constraints          []string   `yaml:"constraints" json:"constraints"`
-	Acceptance           []string   `yaml:"acceptance" json:"acceptance"`
-	Workflow             string     `yaml:"workflow" json:"workflow"`
-	Gate                 GateMode   `yaml:"gate,omitempty" json:"gate,omitempty"`
-	AllowHarnessChanges  bool       `yaml:"allow_harness_changes,omitempty" json:"allow_harness_changes,omitempty"`
-	Size                 string     `yaml:"size,omitempty" json:"size,omitempty"`
-	Uncertainty          string     `yaml:"uncertainty,omitempty" json:"uncertainty,omitempty"`
-	Risk                 string     `yaml:"risk,omitempty" json:"risk,omitempty"`
-	Subtasks             []WorkUnit `yaml:"subtasks,omitempty" json:"subtasks,omitempty"`
+	BaseBranch           string             `yaml:"base_branch,omitempty" json:"base_branch,omitempty"`
+	ID                   string             `yaml:"id" json:"id"`
+	IssueNumber          int                `yaml:"issue_number,omitempty" json:"issue_number,omitempty"`
+	ParentIssue          int                `yaml:"parent_issue,omitempty" json:"parent_issue,omitempty"`
+	DependsOn            []int              `yaml:"depends_on,omitempty" json:"depends_on,omitempty"`
+	ExpectedWrites       ExpectedWritePaths `yaml:"expected_writes,omitempty" json:"expected_writes,omitempty"`
+	RequiredCapabilities []string           `yaml:"required_capabilities,omitempty" json:"required_capabilities,omitempty"`
+	Title                string             `yaml:"title,omitempty" json:"title,omitempty"`
+	Objective            string             `yaml:"objective" json:"objective"`
+	Constraints          []string           `yaml:"constraints" json:"constraints"`
+	Acceptance           []string           `yaml:"acceptance" json:"acceptance"`
+	Workflow             string             `yaml:"workflow" json:"workflow"`
+	Gate                 GateMode           `yaml:"gate,omitempty" json:"gate,omitempty"`
+	AllowHarnessChanges  bool               `yaml:"allow_harness_changes,omitempty" json:"allow_harness_changes,omitempty"`
+	Size                 string             `yaml:"size,omitempty" json:"size,omitempty"`
+	Uncertainty          string             `yaml:"uncertainty,omitempty" json:"uncertainty,omitempty"`
+	Risk                 string             `yaml:"risk,omitempty" json:"risk,omitempty"`
+	Subtasks             []WorkUnit         `yaml:"subtasks,omitempty" json:"subtasks,omitempty"`
 }
 
 type Lease struct {

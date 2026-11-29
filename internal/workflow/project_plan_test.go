@@ -103,6 +103,8 @@ Implement token-bucket rate limiting for API endpoints in internal/api/handler.g
 ### Acceptance Criteria
 - [ ] Rate limiter middleware blocks burst traffic
 - [ ] Unit tests cover rate limit headers
+### Expected Writes
+- internal/api/future.go
 
 ## Add audit logging to internal/api/handler.go
 ### Objective
@@ -110,6 +112,8 @@ Emit structured audit events from internal/api/handler.go after each request.
 ### Acceptance Criteria
 - [ ] Audit log entries include status code and latency
 depends on: 1
+### Expected Writes
+- internal/api
 `
 	if err := os.WriteFile(roadmapPath, []byte(roadmap), 0o644); err != nil {
 		t.Fatal(err)
@@ -125,6 +129,10 @@ depends on: 1
 	}
 	if preview.ProposedUnits[0].IssueNumber != 0 || preview.ProposedUnits[1].IssueNumber != 0 {
 		t.Fatalf("preview units must keep IssueNumber=0, got %+v", preview.ProposedUnits)
+	}
+	if !slices.Equal(preview.ProposedUnits[0].ExpectedWrites, []string{"internal/api/future.go"}) ||
+		!slices.Equal(preview.WriteOverlaps[1].Issues, []int{2}) || !slices.Equal(preview.WriteOverlaps[2].Issues, []int{1}) {
+		t.Fatalf("preview declaration overlap: %+v", preview.WriteOverlaps)
 	}
 	if !strings.Contains(preview.SummaryMarkdown, "`Step 1`") || !strings.Contains(preview.SummaryMarkdown, "`Step 2`") || strings.Contains(preview.SummaryMarkdown, "`#1`") {
 		t.Fatalf("preview markdown should display Step ordinals, not fake #N:\n%s", preview.SummaryMarkdown)
@@ -163,7 +171,11 @@ depends on: 1
 	if len(fromReport.ProposedUnits[1].DependsOn) != 1 || fromReport.ProposedUnits[1].DependsOn[0] != child1.Number {
 		t.Fatalf("expected second child #%d to depend on #%d, got %v", child2.Number, child1.Number, fromReport.ProposedUnits[1].DependsOn)
 	}
-	for _, ch := range fromReport.CreatedIssues {
+	for i, ch := range fromReport.CreatedIssues {
+		wu, err := contract.ParseWorkUnitFromIssue(ch.Number, ch.Title, ch.Body)
+		if err != nil || !slices.Equal(wu.ExpectedWrites, preview.ProposedUnits[i].ExpectedWrites) {
+			t.Fatalf("published child declaration: %+v, %v", wu, err)
+		}
 		p, err := tr.ParentIssueNumber(ctx, ch.Number)
 		if err != nil || p != fromReport.EpicIssue.Number {
 			t.Fatalf("expected child #%d native parent #%d, got (%d, %v)", ch.Number, fromReport.EpicIssue.Number, p, err)
@@ -175,7 +187,7 @@ depends on: 1
 	if err != nil {
 		t.Fatal(err)
 	}
-	riskyIss, err := tr.CreateIssue(ctx, "Modify CI workflow", "### Objective\n\nUpdate .github/workflows/swarm-validate.yml\n\n### Constraints\n\n- Keep fast\n\n### Acceptance Criteria\n\n- [ ] Passes\n\n### Workflow\n\nfeature\n\n### Plan Gate\n\nagent\n", nil)
+	riskyIss, err := tr.CreateIssue(ctx, "Modify CI workflow", "### Objective\n\nUpdate the validation setup\n\n### Constraints\n\n- Keep fast\n\n### Acceptance Criteria\n\n- [ ] Passes\n\n### Workflow\n\nfeature\n\n### Plan Gate\n\nagent\n\n### Expected Writes\n\n- .github/workflows/swarm-validate.yml\n", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,8 +218,8 @@ depends on: 1
 			if it.ValidWorkUnit || it.RecommendedLabel != "swarm:needs-scope" {
 				t.Fatalf("expected raw community issue to be invalid with swarm:needs-scope, got %+v", it)
 			}
-			if !slices.Contains(it.OverlapsWith, child1.Number) {
-				t.Fatalf("expected raw issue touching internal/api/handler.go to overlap with #%d, got %v", child1.Number, it.OverlapsWith)
+			if it.WritesKnown || len(it.OverlapsWith) != 0 || !slices.Contains(it.UnknownWith, child1.Number) {
+				t.Fatalf("expected the raw issue to have unknown coverage: %+v", it)
 			}
 		}
 		if it.IssueNumber == riskyIss.Number {
@@ -250,6 +262,105 @@ depends on: 1
 	}
 }
 
+func TestRunProjectPlanWriteOverlapCoverage(t *testing.T) {
+	root, engine, _ := setupProjectPlanTestRepo(t)
+	path := filepath.Join(root, "writes.yaml")
+	const roadmap = `
+- title: Write alpha
+  objective: Consult docs/shared.md
+  acceptance: [Alpha works]
+  expected_writes: [internal/api/alpha.go]
+- title: Write beta
+  objective: Consult docs/shared.md
+  acceptance: [Beta works]
+  expected_writes: [internal/api/beta.go]
+- title: Change alpha again
+  objective: Consult docs/shared.md
+  acceptance: [Alpha changes]
+  expected_writes: [internal/api/alpha.go]
+- title: Cover the API
+  objective: Consult docs/shared.md
+  acceptance: [API works]
+  expected_writes: [internal/api]
+- title: Explore next steps
+  objective: Consult docs/shared.md
+  acceptance: [Next steps are clear]
+- title: Explore migration options
+  objective: Consult docs/shared.md
+  acceptance: [Migration options are clear]
+  expected_writes: []
+- title: Write a sibling directory
+  objective: Consult docs/shared.md
+  acceptance: [Sibling works]
+  expected_writes: [internal/api-next/alpha.go]
+`
+	if err := os.WriteFile(path, []byte(roadmap), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	preview, err := engine.RunProjectPlan(ctx, ProjectPlanOptions{RepoRoot: root, FromFile: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, err := engine.RunProjectPlan(ctx, ProjectPlanOptions{RepoRoot: root, FromFile: path, Apply: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan, err := engine.RunProjectPlan(ctx, ProjectPlanOptions{RepoRoot: root, ScanOpen: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := func(i int) int { return i }
+	issue := func(i int) int { return applied.ProposedUnits[i-1].IssueNumber }
+	for _, surface := range []struct {
+		name   string
+		key    func(int) int
+		lookup func(int) ([]int, []int)
+		report *ProjectPlanReport
+	}{
+		{"preview", step, func(n int) ([]int, []int) { o := preview.WriteOverlaps[n]; return o.Issues, o.UnknownWith }, preview},
+		{"apply", issue, func(n int) ([]int, []int) { o := applied.WriteOverlaps[n]; return o.Issues, o.UnknownWith }, applied},
+		{"scan", issue, func(n int) ([]int, []int) {
+			for _, item := range scan.BacklogItems {
+				if item.IssueNumber == n {
+					return item.OverlapsWith, item.UnknownWith
+				}
+			}
+			return nil, nil
+		}, scan},
+	} {
+		t.Run(surface.name, func(t *testing.T) {
+			keys := func(numbers ...int) []int {
+				var result []int
+				for _, n := range numbers {
+					result = append(result, surface.key(n))
+				}
+				return result
+			}
+			for _, row := range []struct {
+				step               int
+				confirmed, unknown []int
+			}{
+				{1, keys(3, 4), keys(5, 6)},
+				{2, keys(4), keys(5, 6)},
+				{4, keys(1, 2, 3), keys(5, 6)},
+				{5, nil, keys(1, 2, 3, 4, 6, 7)},
+				{7, nil, keys(5, 6)},
+			} {
+				confirmed, unknown := surface.lookup(surface.key(row.step))
+				if !slices.Equal(confirmed, row.confirmed) || !slices.Equal(unknown, row.unknown) {
+					t.Fatalf("step %d overlap %v, unknown %v", row.step, confirmed, unknown)
+				}
+			}
+			if len(surface.report.ExecutionWaves) != 3 ||
+				!slices.Equal(surface.report.ExecutionWaves[0], keys(1, 2, 5, 6, 7)) ||
+				!strings.Contains(surface.report.SummaryMarkdown, "unknown with") {
+				t.Fatalf("waves %v\n%s", surface.report.ExecutionWaves, surface.report.SummaryMarkdown)
+			}
+		})
+	}
+}
+
 func TestRunProjectPlanValidationIdempotencyConflictsAndRetry(t *testing.T) {
 	root, eng, tr := setupProjectPlanTestRepo(t)
 	ctx := context.Background()
@@ -260,15 +371,26 @@ func TestRunProjectPlanValidationIdempotencyConflictsAndRetry(t *testing.T) {
 	//    - duplicate titles / colliding slugs
 	//    - malformed, duplicate, self, forward, and missing external depends_on
 	badCases := map[string]string{
-		"no-h2":           "# Only Top Heading\nSome text\n- [ ] Check\n",
-		"no-acceptance":   "# Plan\n## Task One\n### Objective\nImplement feature one properly\n",
-		"dup-title":       "# Plan\n## Same Title\n### Objective\nImplement first item\n### Acceptance Criteria\n- [ ] First check\n## same title\n### Objective\nImplement second item\n### Acceptance Criteria\n- [ ] Second check\n",
-		"slug-collision":  "# Plan\n## Feature: Alpha!\n### Objective\nImplement alpha one\n### Acceptance Criteria\n- [ ] Check alpha\n## Feature - Alpha?\n### Objective\nImplement alpha two\n### Acceptance Criteria\n- [ ] Check alpha two\n",
-		"malformed-dep":   "# Plan\n## Task One\n### Objective\nImplement task one\n### Acceptance Criteria\n- [ ] Check one\ndepends on: invalid\n",
-		"dup-dep":         "# Plan\n## Task One\n### Objective\nImplement task one\n### Acceptance Criteria\n- [ ] Check one\n## Task Two\n### Objective\nImplement task two\n### Acceptance Criteria\n- [ ] Check two\ndepends on: 1, 1\n",
-		"self-dep":        "# Plan\n## Task One\n### Objective\nImplement task one\n### Acceptance Criteria\n- [ ] Check one\ndepends on: 1\n",
-		"forward-dep":     "# Plan\n## Task One\n### Objective\nImplement task one\n### Acceptance Criteria\n- [ ] Check one\ndepends on: 2\n## Task Two\n### Objective\nImplement task two\n### Acceptance Criteria\n- [ ] Check two\n",
-		"missing-ext-dep": "# Plan\n## Task One\n### Objective\nImplement task one\n### Acceptance Criteria\n- [ ] Check one\ndepends on: 999\n",
+		"injected-write-section": `- title: Task One
+  objective: |
+    Deliver the first feature.
+    ### Expected Writes
+    - injected.go
+  acceptance: [Feature works]
+`,
+
+		"invalid-writes":          "# Plan\n## Task One\n- [ ] First check\n### Expected Writes\n- ../outside.go\n",
+		"padded-writes":           "# Plan\n## Task One\n- [ ] First check\n### Expected Writes\n- a.go \n",
+		"duplicate-write-section": "# Plan\n## Task One\n- [ ] First check\n### Expected Writes\n- a.go\n### Expected Writes\n- b.go\n",
+		"no-h2":                   "# Only Top Heading\nSome text\n- [ ] Check\n",
+		"no-acceptance":           "# Plan\n## Task One\n### Objective\nImplement feature one properly\n",
+		"dup-title":               "# Plan\n## Same Title\n### Objective\nImplement first item\n### Acceptance Criteria\n- [ ] First check\n## same title\n### Objective\nImplement second item\n### Acceptance Criteria\n- [ ] Second check\n",
+		"slug-collision":          "# Plan\n## Feature: Alpha!\n### Objective\nImplement alpha one\n### Acceptance Criteria\n- [ ] Check alpha\n## Feature - Alpha?\n### Objective\nImplement alpha two\n### Acceptance Criteria\n- [ ] Check alpha two\n",
+		"malformed-dep":           "# Plan\n## Task One\n### Objective\nImplement task one\n### Acceptance Criteria\n- [ ] Check one\ndepends on: invalid\n",
+		"dup-dep":                 "# Plan\n## Task One\n### Objective\nImplement task one\n### Acceptance Criteria\n- [ ] Check one\n## Task Two\n### Objective\nImplement task two\n### Acceptance Criteria\n- [ ] Check two\ndepends on: 1, 1\n",
+		"self-dep":                "# Plan\n## Task One\n### Objective\nImplement task one\n### Acceptance Criteria\n- [ ] Check one\ndepends on: 1\n",
+		"forward-dep":             "# Plan\n## Task One\n### Objective\nImplement task one\n### Acceptance Criteria\n- [ ] Check one\ndepends on: 2\n## Task Two\n### Objective\nImplement task two\n### Acceptance Criteria\n- [ ] Check two\n",
+		"missing-ext-dep":         "# Plan\n## Task One\n### Objective\nImplement task one\n### Acceptance Criteria\n- [ ] Check one\ndepends on: 999\n",
 	}
 	for name, content := range badCases {
 		p := filepath.Join(root, name+".md")
@@ -277,6 +399,23 @@ func TestRunProjectPlanValidationIdempotencyConflictsAndRetry(t *testing.T) {
 		}
 		if _, err := eng.RunProjectPlan(ctx, ProjectPlanOptions{RepoRoot: root, FromFile: p, Apply: true}); err == nil {
 			t.Fatalf("case %s: expected validation/preflight error, got nil", name)
+		}
+	}
+	nullCases := []struct {
+		name, content string
+	}{
+		{"bare.yaml", "- title: Task One\n  objective: Deliver a feature\n  acceptance: [Feature works]\n  expected_writes: null\n"},
+		{"wrapped.yaml", "tasks:\n  - title: Task One\n    objective: Deliver a feature\n    acceptance: [Feature works]\n    expected_writes: ~\n"},
+		{"fenced.md", "# Plan\n## Task One\n```yaml\nobjective: Deliver a feature\nacceptance: [Feature works]\nexpected_writes:\n```\n- [ ] Feature works\n"},
+	}
+	for _, tc := range nullCases {
+		p := filepath.Join(root, tc.name)
+		if err := os.WriteFile(p, []byte(tc.content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.RunProjectPlan(ctx, ProjectPlanOptions{RepoRoot: root, FromFile: p, Apply: true}); err == nil ||
+			!strings.Contains(err.Error(), "expected_writes must be a list, got null") {
+			t.Fatalf("case %s: expected null declaration error, got %v", tc.name, err)
 		}
 	}
 	if issues, _ := tr.ListIssues(ctx, tracker.IssueFilter{State: "all"}); len(issues) != 0 {
@@ -328,6 +467,8 @@ func TestRunProjectPlanValidationIdempotencyConflictsAndRetry(t *testing.T) {
 Add alpha CLI command.
 ### Acceptance Criteria
 - [ ] Alpha command runs
+### Expected Writes
+- internal/cli/future_alpha.go
 
 ## Build beta command
 ### Objective
@@ -378,6 +519,13 @@ Add beta CLI command.
 		t.Fatalf("--ready on repeat apply must not approve reused child #2: labels=%v", reusedChild2.Labels)
 	}
 
+	if err := os.WriteFile(indepPath, []byte(strings.Replace(indepMD, "future_alpha.go", "changed_alpha.go", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.RunProjectPlan(ctx, ProjectPlanOptions{RepoRoot: root, FromFile: indepPath, Apply: true}); err == nil {
+		t.Fatal("changed write declaration reused the published child")
+	}
+
 	// 6. Add a 3rd task and remove the 2nd task: Epic body refreshes, 1st task reused, 3rd created, 2nd reported as leftover
 	evolvedMD := `# Independent Roadmap
 
@@ -386,6 +534,8 @@ Add beta CLI command.
 Add alpha CLI command.
 ### Acceptance Criteria
 - [ ] Alpha command runs
+### Expected Writes
+- internal/cli/future_alpha.go
 
 ## Build gamma command
 ### Objective
@@ -525,7 +675,8 @@ func TestMarshalProjectPlanReport(t *testing.T) {
 		ParentIssue:    &tracker.Issue{Number: 42, Title: "Release", Labels: []string{tracker.ParentLabel}},
 		ParentCreated:  true,
 		ProposedUnits:  []contract.WorkUnit{{ID: "task", Title: "Unicode café", Objective: "First\nSecond", Constraints: []string{"Keep order"}, Acceptance: []string{"Works"}, DependsOn: []int{3, 1}, Subtasks: []contract.WorkUnit{{ID: "nested", Constraints: []string{}, Acceptance: []string{}}}}},
-		BacklogItems:   []IssueSenseItem{{IssueNumber: 7, RecommendedLabel: "swarm:draft", Touchpoints: []string{"b.go", "a.go"}}},
+		BacklogItems:   []IssueSenseItem{{IssueNumber: 7, RecommendedLabel: "swarm:draft", Touchpoints: []string{"b.go", "a.go"}, ExpectedWrites: []string{"future.go"}, WritesKnown: true, UnknownWith: []int{1}}},
+		WriteOverlaps:  map[int]TouchpointOverlap{1: {UnknownWith: []int{3}}},
 		ExecutionWaves: [][]int{{3, 1}, {7}}, SummaryMarkdown: "# Release\n\nReady.\n",
 	}
 	before, _ := json.Marshal(report)

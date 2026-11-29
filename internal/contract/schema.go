@@ -5,9 +5,12 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"strings"
+	"unicode"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	"gopkg.in/yaml.v3"
 )
 
 //go:embed workunit.schema.json
@@ -24,11 +27,57 @@ func ArtifactSchemaBytes() []byte {
 	return artifactSchemaBytes
 }
 
+// ExpectedWritePaths is a literal list of repository-relative write hints.
+type ExpectedWritePaths []string
+
+// UnmarshalYAML rejects implicit YAML scalar conversions and dropped null items.
+func (paths *ExpectedWritePaths) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.SequenceNode {
+		return fmt.Errorf("expected_writes must be a list of strings")
+	}
+	decoded := make(ExpectedWritePaths, 0, len(node.Content))
+	for _, item := range node.Content {
+		if item.Kind != yaml.ScalarNode || item.ShortTag() != "!!str" {
+			return fmt.Errorf("expected_writes item at line %d must be a string", item.Line)
+		}
+		decoded = append(decoded, item.Value)
+	}
+	if err := ValidateExpectedWrites(decoded); err != nil {
+		return err
+	}
+	*paths = decoded
+	return nil
+}
+
+// ValidateExpectedWrites checks the declaration without inspecting the filesystem.
+func ValidateExpectedWrites(paths []string) error {
+	seen := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		if !fs.ValidPath(path) || path == "." || strings.TrimSpace(path) != path ||
+			strings.ContainsAny(path, "\\:*?[]{}<>`#~|&") || strings.ContainsFunc(path, unicode.IsControl) {
+			return fmt.Errorf("invalid expected_writes path %q: use a clean repository-relative path", path)
+		}
+		for _, part := range strings.Split(path, "/") {
+			if strings.TrimSpace(part) != part {
+				return fmt.Errorf("invalid expected_writes path %q: padded component", path)
+			}
+		}
+		if seen[path] {
+			return fmt.Errorf("duplicate expected_writes path %q", path)
+		}
+		seen[path] = true
+	}
+	return nil
+}
+
 func ValidateWorkUnit(wu *WorkUnit) error {
 	if wu == nil {
 		return fmt.Errorf("work unit is nil")
 	}
 	if err := ValidateBaseBranch(wu.BaseBranch); err != nil {
+		return err
+	}
+	if err := ValidateExpectedWrites(wu.ExpectedWrites); err != nil {
 		return err
 	}
 	for i := range wu.Subtasks {

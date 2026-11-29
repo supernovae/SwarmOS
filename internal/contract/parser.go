@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,7 +26,7 @@ func StripHTMLComments(s string) string {
 
 // ParseWorkUnitFromIssue parses a WorkUnit from an issue body using 3 deterministic formats in priority order:
 // 1. Fenced YAML block tagged ```yaml swarm-workunit or ```yaml
-// 2. GitHub Issue Form markdown sections (### Objective, ### Constraints, ### Acceptance Criteria, ### Workflow, ### Plan Gate)
+// 2. GitHub Issue Form markdown sections (Objective, Constraints, Acceptance Criteria, Workflow, Plan Gate, Expected Writes)
 // 3. External file reference swarm-workunit-path: .swarm/workunits/<id>.yaml
 func ParseWorkUnitFromIssue(issueNum int, title, body string) (*WorkUnit, error) {
 	return ParseWorkUnitFromIssueWithRoot(issueNum, title, body, ".")
@@ -42,6 +43,11 @@ func ParseWorkUnitFromIssueWithRoot(issueNum int, title, body, repoRoot string) 
 		yamlContent := matches[1]
 		var candidate WorkUnit
 		if err := yaml.Unmarshal([]byte(yamlContent), &candidate); err == nil && (candidate.Objective != "" || candidate.Workflow != "" || len(candidate.Acceptance) > 0) {
+			if cleanBody != body {
+				if err := validateRawFencedWrites(body, yamlContent, &candidate); err != nil {
+					return nil, err
+				}
+			}
 			wu = &candidate
 		} else if err != nil {
 			return nil, fmt.Errorf("invalid fenced YAML workunit in issue #%d: %w", issueNum, err)
@@ -50,10 +56,11 @@ func ParseWorkUnitFromIssueWithRoot(issueNum int, title, body, repoRoot string) 
 
 	// 2. Check GitHub Issue Form markdown sections
 	if wu == nil && strings.Contains(cleanBody, "### ") {
-		parsed, ok := parseMarkdownSections(cleanBody)
-		if ok {
-			wu = parsed
+		wu, err = parseMarkdownSections(body)
+		if err != nil {
+			return nil, err
 		}
+
 	}
 
 	// 3. Check external file reference
@@ -103,7 +110,100 @@ func ParseWorkUnitFromIssueWithRoot(issueNum int, title, body, repoRoot string) 
 	return wu, nil
 }
 
-func parseMarkdownSections(cleanBody string) (*WorkUnit, bool) {
+// Locate the visible fence in the raw body to catch comments removed from a path.
+func validateRawFencedWrites(body, cleanedYAML string, expected *WorkUnit) error {
+	if !hasExpectedWrites(expected) {
+		return nil
+	}
+	masked := htmlCommentRegex.ReplaceAllStringFunc(body, func(comment string) string {
+		bytes := []byte(comment)
+		for i, b := range bytes {
+			if b != '\n' {
+				bytes[i] = ' '
+			}
+		}
+		return string(bytes)
+	})
+	loc := fencedYAMLBlockRegex.FindStringSubmatchIndex(masked)
+	if loc == nil {
+		return fmt.Errorf("ambiguous fenced YAML for expected_writes")
+	}
+	raw := body[loc[2]:loc[3]]
+	if raw == cleanedYAML {
+		return nil
+	}
+	var original WorkUnit
+	if err := yaml.Unmarshal([]byte(raw), &original); err != nil || !equalExpectedWrites(expected, &original) {
+		return fmt.Errorf("ambiguous HTML comment in expected_writes")
+	}
+	return nil
+}
+
+func hasExpectedWrites(wu *WorkUnit) bool {
+	if len(wu.ExpectedWrites) > 0 {
+		return true
+	}
+	for i := range wu.Subtasks {
+		if hasExpectedWrites(&wu.Subtasks[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func equalExpectedWrites(a, b *WorkUnit) bool {
+	if !slices.Equal(a.ExpectedWrites, b.ExpectedWrites) || len(a.Subtasks) != len(b.Subtasks) {
+		return false
+	}
+	for i := range a.Subtasks {
+		if !equalExpectedWrites(&a.Subtasks[i], &b.Subtasks[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseMarkdownExpectedWrites reads the explicit literal list from an issue or roadmap task.
+func ParseMarkdownExpectedWrites(body string) ([]string, error) {
+	// Keep an inline comment visible to the path validator, while ignoring
+	// standalone comments such as tracker metadata and hidden section examples.
+	body = htmlCommentRegex.ReplaceAllStringFunc(body, func(comment string) string {
+		return "<!-- -->" + strings.Repeat("\n", strings.Count(comment, "\n"))
+	})
+	var writes []string
+	inSection, seen := false, false
+	for _, line := range strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		heading := strings.TrimSpace(strings.ReplaceAll(trimmed, "<!-- -->", ""))
+		if header, ok := strings.CutPrefix(heading, "### "); ok {
+			inSection = strings.EqualFold(strings.TrimSpace(header), "Expected Writes")
+			if inSection && strings.Contains(trimmed, "<!-- -->") {
+				return nil, fmt.Errorf("ambiguous HTML comment in Expected Writes heading")
+			}
+			if inSection && seen {
+				return nil, fmt.Errorf("duplicate Expected Writes sections")
+			}
+			seen = seen || inSection
+			continue
+		}
+		if !inSection || trimmed == "" || trimmed == "<!-- -->" {
+			continue
+		}
+		path, ok := strings.CutPrefix(line, "- ")
+		if !ok {
+			return nil, fmt.Errorf("invalid Expected Writes list item %q", line)
+		}
+		writes = append(writes, path)
+	}
+	return writes, ValidateExpectedWrites(writes)
+}
+
+func parseMarkdownSections(body string) (*WorkUnit, error) {
+	writes, err := ParseMarkdownExpectedWrites(body)
+	if err != nil {
+		return nil, err
+	}
+	cleanBody := StripHTMLComments(body)
 	sections := make(map[string]string)
 	lines := strings.Split(strings.ReplaceAll(cleanBody, "\r\n", "\n"), "\n")
 
@@ -131,10 +231,11 @@ func parseMarkdownSections(cleanBody string) (*WorkUnit, bool) {
 	flush()
 
 	if len(sections) == 0 {
-		return nil, false
+		return nil, nil
 	}
 
 	wu := &WorkUnit{
+		ExpectedWrites:       writes,
 		BaseBranch:           strings.TrimSpace(sections["base branch"]),
 		Objective:            sections["objective"],
 		Constraints:          parseListItems(sections["constraints"]),
@@ -182,7 +283,7 @@ func parseMarkdownSections(cleanBody string) (*WorkUnit, bool) {
 	if wu.Risk == "_no response_" {
 		wu.Risk = ""
 	}
-	return wu, true
+	return wu, nil
 }
 
 func parseIssueNumbers(raw string) []int {
@@ -234,6 +335,22 @@ func parseListItems(section string) []string {
 		}
 	}
 	return items
+}
+
+// FormatIssueMarkdownWithWriteCheck verifies the declaration survives publication.
+func FormatIssueMarkdownWithWriteCheck(wu *WorkUnit) (string, error) {
+	if err := ValidateExpectedWrites(wu.ExpectedWrites); err != nil {
+		return "", err
+	}
+	body := FormatIssueMarkdown(wu)
+	parsed, err := ParseWorkUnitFromIssue(wu.IssueNumber, wu.Title, body)
+	if err != nil {
+		return "", err
+	}
+	if !slices.Equal(wu.ExpectedWrites, parsed.ExpectedWrites) {
+		return "", fmt.Errorf("formatted WorkUnit changed Expected Writes")
+	}
+	return body, nil
 }
 
 func FormatIssueMarkdown(wu *WorkUnit) string {
@@ -294,6 +411,12 @@ func FormatIssueMarkdown(wu *WorkUnit) string {
 	}
 	if wu.Risk != "" {
 		sb.WriteString("\n### Risk\n\n" + wu.Risk + "\n")
+	}
+	if len(wu.ExpectedWrites) > 0 {
+		sb.WriteString("\n### Expected Writes\n\n")
+		for _, path := range wu.ExpectedWrites {
+			sb.WriteString("- " + path + "\n")
+		}
 	}
 	return sb.String()
 }

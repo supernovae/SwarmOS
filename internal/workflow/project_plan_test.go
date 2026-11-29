@@ -401,23 +401,6 @@ func TestRunProjectPlanValidationIdempotencyConflictsAndRetry(t *testing.T) {
 			t.Fatalf("case %s: expected validation/preflight error, got nil", name)
 		}
 	}
-	nullCases := []struct {
-		name, content string
-	}{
-		{"bare.yaml", "- title: Task One\n  objective: Deliver a feature\n  acceptance: [Feature works]\n  expected_writes: null\n"},
-		{"wrapped.yaml", "tasks:\n  - title: Task One\n    objective: Deliver a feature\n    acceptance: [Feature works]\n    expected_writes: ~\n"},
-		{"fenced.md", "# Plan\n## Task One\n```yaml\nobjective: Deliver a feature\nacceptance: [Feature works]\nexpected_writes:\n```\n- [ ] Feature works\n"},
-	}
-	for _, tc := range nullCases {
-		p := filepath.Join(root, tc.name)
-		if err := os.WriteFile(p, []byte(tc.content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := eng.RunProjectPlan(ctx, ProjectPlanOptions{RepoRoot: root, FromFile: p, Apply: true}); err == nil ||
-			!strings.Contains(err.Error(), "expected_writes must be a list, got null") {
-			t.Fatalf("case %s: expected null declaration error, got %v", tc.name, err)
-		}
-	}
 	if issues, _ := tr.ListIssues(ctx, tracker.IssueFilter{State: "all"}); len(issues) != 0 {
 		t.Fatalf("expected 0 issues after validation failures, got %d", len(issues))
 	}
@@ -577,6 +560,37 @@ depends on: 1
 	}
 	if all, _ := tr.ListIssues(ctx, tracker.IssueFilter{State: "all"}); len(all) != 4 {
 		t.Fatalf("expected issue count to remain 4 after conflict, got %d", len(all))
+	}
+}
+
+func TestRunProjectPlanRejectsNullExpectedWrites(t *testing.T) {
+	cases := []struct {
+		name, content, wantError string
+	}{
+		{"bare.yaml", "- title: Task One\n  objective: Deliver a feature\n  acceptance: [Feature works]\n  expected_writes: null\n", "expected_writes must be a list, got null"},
+		{"wrapped.yaml", "tasks:\n  - title: Task One\n    objective: Deliver a feature\n    acceptance: [Feature works]\n    expected_writes: ~\n", "expected_writes must be a list, got null"},
+		{"fenced.md", "# Plan\n## Task One\n```yaml\nobjective: Deliver a feature\nacceptance: [Feature works]\nexpected_writes:\n```\n- [ ] Feature works\n", "expected_writes must be a list, got null"},
+		{"escaped.md", "# Plan\n## Task One\n```yaml\nobjective: Deliver a feature\nconstraints: []\nacceptance: [Feature works]\nworkflow: feature\n" + `"expected_\x77rites": null` + "\n```\n", "expected_writes"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root, eng, tr := setupProjectPlanTestRepo(t)
+			ctx := t.Context()
+			path := filepath.Join(root, tc.name)
+			if err := os.WriteFile(path, []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for _, apply := range []bool{false, true} {
+				_, err := eng.RunProjectPlan(ctx, ProjectPlanOptions{RepoRoot: root, FromFile: path, Apply: apply})
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Errorf("apply=%v: expected %q error, got %v", apply, tc.wantError, err)
+				}
+			}
+			issues, err := tr.ListIssues(ctx, tracker.IssueFilter{State: "all"})
+			if err != nil || len(issues) != 0 {
+				t.Fatalf("expected no tracker issues, got %d (list error: %v)", len(issues), err)
+			}
+		})
 	}
 }
 

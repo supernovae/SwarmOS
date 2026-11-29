@@ -834,6 +834,11 @@ func (e *Engine) parseOrSynthesizeRoadmap(ctx context.Context, root, absSource, 
 			Subtasks  []contract.WorkUnit `yaml:"subtasks"`
 		}
 		wrapErr := yaml.Unmarshal([]byte(raw), &wrapper)
+		for _, err := range []error{listErr, wrapErr} {
+			if errors.Is(err, contract.ErrExpectedWrites) {
+				return nil, fmt.Errorf("parse YAML roadmap %s: %w", displayPath, err)
+			}
+		}
 		if wrapErr == nil {
 			combined := append(append(wrapper.WorkUnits, wrapper.Tasks...), wrapper.Subtasks...)
 			if len(combined) > 0 {
@@ -1106,7 +1111,8 @@ func parseMarkdownRoadmap(raw, sourcePath string, defaultConstraints []string, d
 			continue
 		}
 
-		if strings.Contains(body, "```yaml") && strings.Contains(body, "expected_writes") {
+		if errors.Is(structuredErr, contract.ErrExpectedWrites) ||
+			(strings.Contains(body, "```yaml") && strings.Contains(body, "expected_writes")) {
 			return nil, fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, sec.title, structuredErr)
 		}
 		var objectiveParts []string

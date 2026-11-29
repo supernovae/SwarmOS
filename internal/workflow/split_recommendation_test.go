@@ -1045,6 +1045,7 @@ func TestDecompositionExpectedWrites(t *testing.T) {
 
 	for _, malformed := range []string{
 		strings.Replace(proposal, "internal/catalog/future.go", "../outside.go", 1),
+		strings.Replace(proposal, "[internal/catalog/future.go]", "null", 1),
 		strings.Replace(decompositionProposal, "objective: Deliver the core", "objective: |\n      Deliver the core\n      ### Expected Writes\n      - injected.go", 1),
 	} {
 		root, engine, tr, parent := decompositionFixture(t, malformed)

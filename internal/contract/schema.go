@@ -4,6 +4,7 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"strings"
@@ -30,20 +31,56 @@ func ArtifactSchemaBytes() []byte {
 // ExpectedWritePaths is a literal list of repository-relative write hints.
 type ExpectedWritePaths []string
 
+// ErrExpectedWrites identifies an invalid structured write declaration.
+var ErrExpectedWrites = errors.New("invalid expected_writes")
+
+func (wu *WorkUnit) UnmarshalYAML(decode func(any) error) error {
+	type plainWorkUnit WorkUnit
+	return DecodeExpectedWritesYAML(decode, (*plainWorkUnit)(wu))
+}
+
+// DecodeExpectedWritesYAML checks field presence before decoding a WorkUnit or
+// split child because yaml.v3 skips field decoders for nulls.
+func DecodeExpectedWritesYAML(decode func(any) error, target any) error {
+	var fields map[string]yaml.Node
+	if err := decode(&fields); err != nil {
+		return err
+	}
+	if writes, present := fields["expected_writes"]; present && writes.ShortTag() == "!!null" {
+		return fmt.Errorf("%w: must be a list of strings", ErrExpectedWrites)
+	}
+	return decode(target)
+}
+
 // UnmarshalYAML rejects implicit YAML scalar conversions and dropped null items.
 func (paths *ExpectedWritePaths) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind != yaml.SequenceNode {
-		return fmt.Errorf("expected_writes must be a list of strings")
+		return fmt.Errorf("%w: must be a list of strings", ErrExpectedWrites)
 	}
 	decoded := make(ExpectedWritePaths, 0, len(node.Content))
 	for _, item := range node.Content {
 		if item.Kind != yaml.ScalarNode || item.ShortTag() != "!!str" {
-			return fmt.Errorf("expected_writes item at line %d must be a string", item.Line)
+			return fmt.Errorf("%w: item at line %d must be a string", ErrExpectedWrites, item.Line)
 		}
 		decoded = append(decoded, item.Value)
 	}
 	if err := ValidateExpectedWrites(decoded); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrExpectedWrites, err)
+	}
+	*paths = decoded
+	return nil
+}
+
+func (paths *ExpectedWritePaths) UnmarshalJSON(data []byte) error {
+	var decoded []string
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return fmt.Errorf("%w: %w", ErrExpectedWrites, err)
+	}
+	if decoded == nil {
+		return fmt.Errorf("%w: must be a list of strings", ErrExpectedWrites)
+	}
+	if err := ValidateExpectedWrites(decoded); err != nil {
+		return fmt.Errorf("%w: %w", ErrExpectedWrites, err)
 	}
 	*paths = decoded
 	return nil

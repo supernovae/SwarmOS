@@ -81,6 +81,12 @@ type SplitChild struct {
 	ExpectedWrites contract.ExpectedWritePaths `yaml:"expected_writes,omitempty" json:"expected_writes,omitempty"`
 	Covers         []int                       `yaml:"covers" json:"covers"`
 }
+
+func (child *SplitChild) UnmarshalYAML(decode func(any) error) error {
+	type plainSplitChild SplitChild
+	return contract.DecodeExpectedWritesYAML(decode, (*plainSplitChild)(child))
+}
+
 type splitProposal struct {
 	Version  int              `yaml:"split_proposal_version"`
 	Children []SplitChild     `yaml:"children"`

@@ -933,3 +933,33 @@ func TestRunProjectPlanWriteOverlapCoverage(t *testing.T) {
 		})
 	}
 }
+
+func TestRunProjectPlanRejectsNullExpectedWrites(t *testing.T) {
+	const task = "objective: Deliver the catalog feature\nconstraints: []\nacceptance: [Catalog works]\nworkflow: feature\n"
+	cases := map[string]string{
+		"list.yaml":   "- title: Catalog\n  " + strings.ReplaceAll(task+"expected_writes: null", "\n", "\n  ") + "\n",
+		"wrapper.yml": "tasks:\n  - title: Catalog\n    " + strings.ReplaceAll(task+"expected_writes: ~", "\n", "\n    ") + "\n",
+		"fenced.md":   "# Roadmap\n## Catalog\n```yaml\n" + task + "expected_writes:\n```\n",
+		"escaped.md":  "# Roadmap\n## Catalog\n```yaml\n" + task + `"expected_\x77rites": null` + "\n```\n",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			root, eng, tr := setupProjectPlanTestRepo(t)
+			ctx := context.Background()
+			path := filepath.Join(root, name)
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for _, apply := range []bool{false, true} {
+				_, err := eng.RunProjectPlan(ctx, ProjectPlanOptions{RepoRoot: root, FromFile: path, Apply: apply})
+				if err == nil || !strings.Contains(err.Error(), "expected_writes") {
+					t.Errorf("apply=%v: expected an expected_writes error, got %v", apply, err)
+				}
+			}
+			issues, err := tr.ListIssues(ctx, tracker.IssueFilter{State: "all"})
+			if err != nil || len(issues) != 0 {
+				t.Fatalf("expected no tracker issues, got %d (list error: %v)", len(issues), err)
+			}
+		})
+	}
+}

@@ -3,6 +3,7 @@ package contract
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"os"
 	"path/filepath"
@@ -332,9 +333,25 @@ func TestWorkUnitExpectedWrites(t *testing.T) {
 		}
 	}
 	yamlBase := "```yaml\nobjective: Add catalog\nconstraints: []\nacceptance: [Works]\nworkflow: feature\nexpected_writes: "
-	for _, value := range []string{"[123]", "[null]", "[true]", "[{}]", "a.go", "[a.go, a.go]", `["a<!-- hidden -->.go"]`} {
+	for _, value := range []string{"", "null", "~", "[123]", "[null]", "[true]", "[{}]", "a.go", "[a.go, a.go]", `["a<!-- hidden -->.go"]`} {
 		if _, err := ParseWorkUnitFromIssue(12, "Catalog", yamlBase+value+"\n```"); err == nil {
 			t.Fatalf("accepted YAML declaration %s", value)
+		}
+	}
+	for _, declaration := range []string{
+		"<<: {expected_writes: null}",
+		"empty: &empty null\nexpected_writes: *empty",
+		"subtasks: [{expected_writes: null}]",
+	} {
+		body := strings.TrimSuffix(yamlBase, "expected_writes: ") + declaration + "\n```"
+		if _, err := ParseWorkUnitFromIssue(12, "Catalog", body); !errors.Is(err, ErrExpectedWrites) {
+			t.Errorf("YAML %q: expected declaration error, got %v", declaration, err)
+		}
+	}
+	for _, value := range []string{"null", "[null]", "123", "[123]"} {
+		var decoded WorkUnit
+		if err := json.Unmarshal([]byte(`{"expected_writes":`+value+`}`), &decoded); !errors.Is(err, ErrExpectedWrites) {
+			t.Errorf("JSON %s: expected declaration error, got %v", value, err)
 		}
 	}
 	nested := yamlBase + "[]\nsubtasks:\n  - objective: Deliver the child\n    constraints: []\n    acceptance: [Child works]\n    workflow: feature\n    expected_writes: [child<!-- hidden -->.go]\n```"

@@ -602,3 +602,226 @@ func TestDecompositionAdmissionOpenChildrenAndFallback(t *testing.T) {
 		t.Fatal("refusal changed parent state", err)
 	}
 }
+
+func TestVerifyDependenciesGitHub(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason, blocked string
+	}{
+		{"canceled_unmerged", "not_planned", "closed-unmerged"},
+		{"completed_unmerged", "completed", "closed-unmerged"},
+		{"merged_canceled", "not_planned", ""},
+		{"legacy_merged_open", "", ""},
+		{"open_pr", "completed", "(open)"},
+		{"stale_outcome", "completed", "closed-unmerged"},
+		{"wrong_pr", "completed", "inconsistent PR evidence"},
+		{"wrong_target", "completed", "inconsistent merge evidence"},
+		{"wrong_head", "completed", "inconsistent merge evidence"},
+		{"missing_merge_time", "completed", "inconsistent merge evidence"},
+		{"pr_unavailable", "completed", "unavailable or inconsistent PR evidence"},
+		{"partial_submission", "completed", "incomplete submission identity"},
+		{"completed_absent", "completed", ""},
+		{"completed_unsubmitted", "completed", ""},
+		{"canceled", "not_planned", "closed without completion"},
+		{"duplicate", "duplicate", "closed without completion"},
+		{"unknown", "mystery", "unknown completion history"},
+		{"blank", "", "unknown completion history"},
+		{"open", "", "is open"},
+		{"missing_issue", "completed", "invalid issue evidence"},
+		{"wrong_issue", "completed", "invalid issue evidence"},
+		{"pr_as_issue", "completed", "invalid issue evidence"},
+		{"ledger_unavailable", "completed", "unavailable ledger evidence"},
+		{"self", "", "references itself"},
+		{"canceled_context", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, local, dependent := testManager(t)
+			ctx := t.Context()
+			body := strings.Replace(dependent.Body, "workflow: feature", "depends_on: [77]\nworkflow: feature", 1)
+			if _, err := local.UpdateIssueBody(ctx, dependent.Number, body); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.ApproveTask(ctx, dependent.Number, "local-dev"); err != nil {
+				t.Fatal(err)
+			}
+			approved, _, err := m.loadReadOnly(ctx, dependent.Number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			remote := t.TempDir()
+			for _, args := range [][]string{
+				{"init", "--bare", "-b", "main", remote},
+				{"-C", m.repoRoot, "remote", "add", "origin", remote},
+				{"-C", m.repoRoot, "push", "origin", "HEAD:refs/heads/main"},
+			} {
+				if out, err := fixtureGitCommand(t, args...).CombinedOutput(); err != nil {
+					t.Fatalf("git %v: %v %s", args, err, out)
+				}
+			}
+			m.SetStore(m.repoRoot, coordination.NewGitStore(m.repoRoot))
+			approvedRaw, err := marshalCoordinatorState(approved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.store.CompareAndSwap(ctx, dependent.Number, "", approvedRaw); err != nil {
+				t.Fatal(err)
+			}
+			submission := IssueState{BaseBranch: "main", Lease: contract.Lease{IssueNumber: 77}, PRNumber: 78, PRURL: "https://github.com/octo/swarm/pull/78", Branch: "work", SubmittedHeadSHA: "head"}
+			prState, head, base := "closed", "head", "main"
+			var merged bool
+			var mergedAt *time.Time
+			prNumber := 78
+			switch tc.name {
+			case "merged_canceled", "legacy_merged_open", "wrong_head", "wrong_target", "missing_merge_time":
+				merged = true
+				now := time.Now().UTC()
+				mergedAt = &now
+			}
+			switch tc.name {
+			case "legacy_merged_open":
+				submission.Lease.Status, submission.Lease.Phase = "completed", "submitted"
+				submission.HeadSHA, submission.SubmittedHeadSHA = "head", ""
+			case "open_pr":
+				prState = "open"
+			case "stale_outcome":
+				submission.PROutcome = &PROutcome{Status: "merged", TargetBranch: "main", Number: 78, Branch: "work", HeadRepo: "octo/swarm", BaseRepo: "octo/swarm"}
+			case "wrong_pr":
+				prNumber++
+			case "wrong_head":
+				head = "different"
+			case "wrong_target":
+				submission.PROutcome = &PROutcome{TargetBranch: "main", Number: 78, Branch: "work", HeadRepo: "octo/swarm", BaseRepo: "octo/swarm"}
+				submission.BaseBranch = ""
+				base = "other"
+			case "missing_merge_time":
+				mergedAt = nil
+			case "partial_submission":
+				submission.PRNumber, submission.PRURL = 0, ""
+			case "completed_unsubmitted":
+				submission = IssueState{Lease: contract.Lease{IssueNumber: 77, Status: "draft"}, HeadSHA: "checkpoint", Branch: "work"}
+			}
+			raw, err := marshalCoordinatorState(&submission)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tc.name {
+			case "completed_absent", "canceled", "duplicate", "unknown", "blank", "open":
+			default:
+				if tc.name == "ledger_unavailable" {
+					raw = []byte("invalid ledger state")
+				}
+				if _, err := m.store.CompareAndSwap(ctx, 77, "", raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, before, err := m.loadReadOnly(ctx, dependent.Number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var writes, issueReads int
+			client, err := api.NewRESTClient(api.ClientOptions{Host: "github.com", AuthToken: "fixture", Transport: decompositionHTTPTransport(func(r *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				if strings.Contains(r.URL.Path, "/issues/") {
+					issueReads++
+				}
+				if r.Method != http.MethodGet {
+					writes++
+				}
+				var response any
+				switch r.URL.Path {
+				case "/repos/octo/swarm/git/ref/heads/main":
+					response = map[string]any{"object": map[string]string{"sha": "base"}}
+				case "/user":
+					response = map[string]string{"login": "local-dev"}
+				case fmt.Sprintf("/repos/octo/swarm/issues/%d", dependent.Number):
+					response = map[string]any{"number": dependent.Number, "title": dependent.Title, "body": body, "state": "open", "labels": []map[string]string{{"name": "swarm:ready"}}, "author_association": "OWNER"}
+				case "/repos/octo/swarm/issues/77":
+					issue := map[string]any{"number": 77, "title": "Delivered in #78", "state": "closed", "state_reason": tc.reason}
+					switch tc.name {
+					case "legacy_merged_open", "open":
+						issue["state"] = "open"
+					case "missing_issue":
+						rec.WriteHeader(http.StatusNotFound)
+					case "wrong_issue":
+						issue["number"] = 79
+					case "pr_as_issue":
+						issue["pull_request"] = map[string]string{"url": "https://api.github.com/repos/octo/swarm/pulls/77"}
+					}
+					response = issue
+				case "/repos/octo/swarm/pulls/78":
+					if tc.name == "pr_unavailable" {
+						rec.WriteHeader(http.StatusNotFound)
+					}
+					response = map[string]any{"number": prNumber, "state": prState, "html_url": submission.PRURL, "merged": merged, "merged_at": mergedAt, "merge_commit_sha": "merge", "body": "This work is finished", "head": map[string]any{"ref": "work", "sha": head, "repo": map[string]string{"full_name": "octo/swarm"}}, "base": map[string]any{"ref": base, "repo": map[string]string{"full_name": "octo/swarm"}}}
+				default:
+					rec.WriteHeader(http.StatusNotFound)
+				}
+				if err := json.NewEncoder(rec).Encode(response); err != nil {
+					t.Fatal(err)
+				}
+				result := rec.Result()
+				result.Request = r
+				return result, nil
+			})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.tracker = tracker.NewGitHubTrackerWithClient("octo", "swarm", client)
+			wu := &contract.WorkUnit{IssueNumber: dependent.Number, DependsOn: []int{77}}
+			if tc.name == "self" {
+				wu.DependsOn = []int{dependent.Number}
+			}
+			if tc.name == "canceled_context" {
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				if err := m.VerifyDependencies(canceled, wu); !errors.Is(err, context.Canceled) || issueReads != 0 {
+					t.Fatalf("canceled lookup: %v, issue reads %d", err, issueReads)
+				}
+				return
+			}
+			verifyErr := m.VerifyDependencies(ctx, wu)
+			results := []error{verifyErr}
+			if tc.name == "canceled_unmerged" {
+				_, claimErr := m.Acquire(ctx, dependent.Number, "local-dev", "mock", "plan", time.Hour, 1)
+				results = append(results, claimErr)
+			}
+			if tc.name == "self" && issueReads != 0 {
+				t.Fatalf("self edge read tracker %d times", issueReads)
+			}
+			for _, err := range results {
+				if tc.blocked == "" {
+					if err != nil {
+						t.Errorf("want verified completion, got %v", err)
+					}
+					continue
+				}
+				if !errors.Is(err, ErrDependenciesUnmet) || !strings.Contains(err.Error(), fmt.Sprintf("issue #%d", wu.DependsOn[0])) ||
+					!strings.Contains(err.Error(), tc.blocked) || !strings.Contains(err.Error(), "swarm issue approve") {
+					t.Errorf("want actionable prerequisite block %q, got %v", tc.blocked, err)
+				}
+			}
+			_, after, err := m.loadReadOnly(ctx, dependent.Number)
+			if err != nil || before != after || writes != 0 {
+				t.Fatalf("claim changed state or tracker: same revision=%t writes=%d err=%v", before == after, writes, err)
+			}
+		})
+	}
+	t.Run("archived_ledger", func(t *testing.T) {
+		m, tr, n, _, destination := archiveManagerFixture(t)
+		ctx := t.Context()
+		if _, err := m.ArchiveIssue(ctx, n, destination, true); err != nil {
+			t.Fatal(err)
+		}
+		m.tracker = &nativeAuthorityTracker{
+			Tracker:    tr,
+			dependency: &tracker.Issue{Number: n, State: "closed", StateReason: "completed"},
+		}
+		wu := &contract.WorkUnit{IssueNumber: n + 1, DependsOn: []int{n}}
+		err := m.VerifyDependencies(ctx, wu)
+		if !errors.Is(err, ErrDependenciesUnmet) || !strings.Contains(err.Error(), "archived ledger evidence") ||
+			!strings.Contains(err.Error(), fmt.Sprintf("swarm repo archive restore %d --apply", n)) {
+			t.Fatalf("want archive recovery guidance, got %v", err)
+		}
+	})
+
+}

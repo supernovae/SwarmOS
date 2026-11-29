@@ -49,7 +49,7 @@ Each claimed issue runs inside its own linked Git worktree at `.swarm/worktrees/
 
 - **Compiled Active Bundle**: SwarmOS generates `.swarm/active/WORKUNIT.md` and `.swarm/active/SYSTEM_PROMPT.md` inside the worktree, adds `.swarm/active/` to the worktree's `.git/info/exclude`, and injects managed pointer blocks into `AGENTS.md` and `CLAUDE.md`.
 - **Atomic Branch Checkpoints**: On handoff or phase completion, SwarmOS strips temporary harness markers, commits the worktree state without rewriting history, and pushes both the checkpoint branch and the updated issue state ref together. Another teammate or worker node pulling the handed-off task fetches and verifies that exact checkpoint SHA before continuing.
-- **Dependency Ordering**: When a `WorkUnit` declares `depends_on`, SwarmOS waits until prerequisite issues are merged/closed (or share an explicitly verified stacked base/checkpoint lineage) before treating the task as ready.
+- **Dependency Ordering**: A `WorkUnit` declares prerequisites through `depends_on`. A recorded submission requires a verified merge of the submitted head into its recorded target. With no recorded submission, the tracker must report an explicit completed closure. GitHub blocked-by links mirror WorkUnit edges for browsing.
 
 ---
 

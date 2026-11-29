@@ -491,3 +491,196 @@ func TestReadinessDoctor(t *testing.T) {
 		}
 	}
 }
+
+const upgradePlannerPath = ".swarm/prompts/planner.md"
+
+func promptUpgradeFixture(t *testing.T) (root, oldHead string) {
+	t.Helper()
+	root = t.TempDir()
+	prGit(t, root, "init", "-b", "main")
+	if _, err := harness.InitRepository(harness.InitOptions{RepoRoot: root, SwarmVersion: "v0.6.0"}); err != nil {
+		t.Fatal(err)
+	}
+	upstream := readPromptUpgradeFile(t, root, upgradePlannerPath)
+	prior := "Prior heading" + upstream[strings.IndexByte(upstream, '\n'):]
+	var metadata struct {
+		Version int               `json:"version"`
+		Pin     string            `json:"swarm_version"`
+		Files   map[string]string `json:"files"`
+	}
+	if err := json.Unmarshal([]byte(readPromptUpgradeFile(t, root, harness.ManifestPath)), &metadata); err != nil {
+		t.Fatal(err)
+	}
+	metadata.Files[upgradePlannerPath] = fmt.Sprintf("%x", sha256.Sum256([]byte(prior)))
+	data, err := json.Marshal(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePromptUpgradeFile(t, root, harness.ManifestPath, string(data))
+	writePromptUpgradeFile(t, root, upgradePlannerPath, prior)
+	prGit(t, root, "add", ".")
+	prGit(t, root, "commit", "-m", "old managed scaffold")
+	writePromptUpgradeFile(t, root, upgradePlannerPath, prior+"\nKeep owner guidance.\n")
+	prGit(t, root, "add", upgradePlannerPath)
+	prGit(t, root, "commit", "-m", "owner guidance")
+	return root, prGit(t, root, "rev-parse", "HEAD")
+}
+
+func readPromptUpgradeFile(t *testing.T, root, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func writePromptUpgradeFile(t *testing.T, root, path, data string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(root, path), []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRepoInitMergePrompts(t *testing.T) {
+	root, _ := promptUpgradeFixture(t)
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := NewRootCmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(append([]string{"--root", root, "repo", "init"}, args...))
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	check := func(args ...string) string {
+		t.Helper()
+		out, err := run(args...)
+		if err != nil {
+			t.Fatalf("init %v: %v\n%s", args, err, out)
+		}
+		return out
+	}
+	if help := check("--help"); !strings.Contains(help, "--merge-prompts --dry-run") {
+		t.Fatal(help)
+	}
+	if ordinary := check("--dry-run"); !strings.Contains(ordinary, "would keep your edits") || !strings.Contains(ordinary, "swarm repo init --merge-prompts --dry-run") {
+		t.Fatal(ordinary)
+	}
+	for _, flag := range []string{"--force", "--sync-labels", "--archive", "--fork-coordinator", "--swarm-version=v0.6.0", "--template-dir=templates"} {
+		if out, err := run("--merge-prompts", flag); err == nil {
+			t.Fatalf("accepted %s: %s", flag, out)
+		}
+	}
+	out := check("--merge-prompts", "--dry-run")
+	for _, want := range []string{"Owner to merged", "Prior template to merged", "+Keep owner guidance.", "-Prior heading"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("preview missing %q:\n%s", want, out)
+		}
+	}
+	var report struct {
+		Decisions []harness.PromptMergeDecision `json:"decisions"`
+		Updated   []string                      `json:"updated"`
+	}
+	jsonPreview := check("--merge-prompts", "--dry-run", "--json")
+	if err := json.Unmarshal([]byte(jsonPreview), &report); err != nil || len(report.Decisions) == 0 || !strings.Contains(jsonPreview, "combined") {
+		t.Fatalf("JSON preview: %v %s", err, jsonPreview)
+	}
+	if status := prGit(t, root, "status", "--porcelain"); status != "" {
+		t.Fatal(status)
+	}
+	if applied := check("--merge-prompts"); !strings.Contains(applied, "Review and commit") {
+		t.Fatal(applied)
+	}
+	changed := prGit(t, root, "diff", "--name-only")
+	if changed != harness.ManifestPath+"\n"+upgradePlannerPath {
+		t.Fatal(changed)
+	}
+	diff := prGit(t, root, "diff")
+	repeat := func(expectedDiff string) {
+		t.Helper()
+		out := check("--merge-prompts", "--json")
+		report.Decisions = nil
+		if err := json.Unmarshal([]byte(out), &report); err != nil || len(report.Updated) != 0 || prGit(t, root, "diff") != expectedDiff {
+			t.Fatalf("repeat: %v %s", err, out)
+		}
+		for _, d := range report.Decisions {
+			if d.Patch != "" || d.Combined != "" || d.Status == "manual" {
+				t.Fatalf("repeat emitted %+v", d)
+			}
+		}
+	}
+	repeat(diff)
+	prGit(t, root, "add", harness.ManifestPath, upgradePlannerPath)
+	prGit(t, root, "commit", "-m", "prompt upgrade")
+	repeat("")
+	writePromptUpgradeFile(t, root, upgradePlannerPath, "Dirty prompt")
+	if out := check("--merge-prompts"); !strings.Contains(out, "(manual)") || strings.Contains(out, "Owner to merged") {
+		t.Fatal(out)
+	}
+	out = check("--merge-prompts", "--json")
+	if err := json.Unmarshal([]byte(out), &report); err != nil || len(report.Updated) != 0 ||
+		!strings.Contains(out, "checkout bytes differ") || strings.Contains(out, `"patch"`) ||
+		readPromptUpgradeFile(t, root, upgradePlannerPath) != "Dirty prompt" {
+		t.Fatalf("manual JSON: %v %s", err, out)
+	}
+}
+
+func TestDoctorPromptScaffoldTrackedRevision(t *testing.T) {
+	root, oldHead := promptUpgradeFixture(t)
+	check := func(sha string, revision int, commitFirst, refresh bool) {
+		t.Helper()
+		for _, args := range [][]string{nil, {"--json"}} {
+			factory := func(context.Context, func(progress.Event)) harness.DoctorRunner {
+				return func(category, name string, check func() harness.DoctorCheck) harness.DoctorCheck {
+					if name == "prompt-scaffold" || name == ".swarm/config.yaml" {
+						return check()
+					}
+					return harness.DoctorCheck{Category: category, Name: name, Status: "OK"}
+				}
+			}
+			cmd := newDoctorCmdWithRunner(&RootOptions{RepoRoot: root}, factory)
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			detail := out.String()
+			if len(args) > 0 {
+				// JSON escapes angle brackets; decode it before checking the advisory.
+				var report struct{ Checks []harness.DoctorCheck }
+				if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+					t.Fatal(err)
+				}
+				for _, c := range report.Checks {
+					if c.Name == "prompt-scaffold" {
+						detail = c.Status + " " + c.Detail
+					}
+				}
+			}
+			if !strings.Contains(detail, fmt.Sprintf("Tracked HEAD %s (declared revision %d,", sha, revision)) ||
+				strings.Contains(detail, "before checking WorkUnit guidance") != commitFirst ||
+				strings.Contains(detail, "swarm issue work <issue-number> --dry-run") != refresh ||
+				(refresh && strings.Contains(detail, "customized-or-unowned")) {
+				t.Fatalf("unexpected doctor detail: %s", detail)
+			}
+		}
+	}
+	check(oldHead, 0, false, false)
+	if _, err := harness.InitRepository(harness.InitOptions{RepoRoot: root, MergePrompts: true}); err != nil {
+		t.Fatal(err)
+	}
+	check(oldHead, 0, true, false)
+	prGit(t, root, "add", harness.ManifestPath, upgradePlannerPath)
+	check(oldHead, 0, true, false)
+	prGit(t, root, "commit", "-m", "prompt upgrade")
+	head := prGit(t, root, "rev-parse", "HEAD")
+	check(head, 1, false, true)
+	writePromptUpgradeFile(t, root, "unrelated.md", "in progress")
+	prGit(t, root, "add", "unrelated.md")
+	writePromptUpgradeFile(t, root, "unrelated.md", "edited again")
+	check(head, 1, false, true)
+}

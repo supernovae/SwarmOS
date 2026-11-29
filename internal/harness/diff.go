@@ -10,6 +10,7 @@ import (
 const maxDiffCells = 4 << 20
 
 const diffContext = 3
+const diffTooLarge = "@@ file too large to diff; compare it by hand @@\n"
 
 type diffOp struct {
 	kind byte // ' ', '-', or '+'
@@ -23,7 +24,7 @@ func unifiedDiff(rel string, before, after []byte) string {
 	fmt.Fprintf(&out, "--- a/%s\n+++ b/%s\n", rel, rel)
 	ops, ok := diffLines(a, b)
 	if !ok {
-		out.WriteString("@@ file too large to diff; compare it by hand @@\n")
+		out.WriteString(diffTooLarge)
 		return out.String()
 	}
 	// aAt[k] and bAt[k] count the lines of each side that precede ops[k].
@@ -59,7 +60,9 @@ func unifiedDiff(rel string, before, after []byte) string {
 		for _, op := range ops[start:end] {
 			out.WriteByte(op.kind)
 			out.WriteString(op.text)
-			out.WriteByte('\n')
+			if !strings.HasSuffix(op.text, "\n") {
+				out.WriteString("\n\\ No newline at end of file\n")
+			}
 		}
 		i = end
 	}
@@ -80,7 +83,11 @@ func splitLines(s string) []string {
 	if s == "" {
 		return nil
 	}
-	return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	lines := strings.SplitAfter(s, "\n")
+	if lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
 }
 
 // diffLines aligns a and b on a longest common subsequence of lines.

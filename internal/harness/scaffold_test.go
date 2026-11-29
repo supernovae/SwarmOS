@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/supernovae/swarmos/internal/contract"
+	"github.com/supernovae/swarmos/internal/safefs"
 	"gopkg.in/yaml.v3"
 )
 
@@ -2274,11 +2275,16 @@ func TestPromptScaffoldAssessment(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	template, err := os.ReadFile(filepath.Join(root, changed))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name, metadata, fileStatus, manifestStatus string
 	}{
 		{"legacy", `{"version":1,"files":{}}`, "current", "valid"},
 		{"older", fmt.Sprintf(`{"version":1,"scaffold_revision":1,"files":{%q:%q}}`, changed, digest([]byte("old"))), "older-managed", "valid"},
+		{"current customization", fmt.Sprintf(`{"version":1,"files":{%q:%q}}`, changed, digest(template)), "current", "valid"},
 		{"mismatch", fmt.Sprintf(`{"version":1,"files":{%q:%q}}`, changed, digest([]byte("different"))), "customized-or-unowned", "valid"},
 		{"invalid hash", `{"version":1,"files":{".swarm/prompts/planner.md":"x"}}`, "unverifiable", "valid"},
 		{"unowned", `{"version":1,"files":{}}`, "customized-or-unowned", "valid"},
@@ -2321,6 +2327,252 @@ func TestPromptScaffoldAssessment(t *testing.T) {
 			}
 			if statuses[changed] != tc.fileStatus || (tc.name == "older" && (statuses[missing] != "missing" || checkout.DeclaredRevision != 1)) {
 				t.Fatalf("unexpected statuses: %v", statuses)
+			}
+		})
+	}
+}
+
+func TestPromptScaffoldMerge(t *testing.T) {
+	const role = ".swarm/prompts/planner.md"
+	const variant = ".swarm/prompts/variants/planner.urgent.md"
+	paths := []string{role, variant}
+	for _, tc := range []struct {
+		name, path, reason string
+	}{
+		{name: "disjoint"},
+		{name: "overlap", path: role, reason: "overlap"},
+		{name: "unknown base", path: role, reason: "no matching same-path blob"},
+		{name: "invalid metadata", path: ManifestPath, reason: "invalid"},
+		{name: "duplicate metadata", path: ManifestPath, reason: "invalid"},
+		{name: "dirty manifest", path: ManifestPath, reason: "checkout metadata differs"},
+		{name: "staged manifest", path: ManifestPath, reason: "index differs"},
+		{name: "dirty prompt", path: role, reason: "checkout bytes differ"},
+		{name: "staged prompt", path: role, reason: "index differs"},
+		{name: "unmerged", path: role, reason: "unmerged"},
+		{name: "symlink", path: role, reason: "regular file"},
+		{name: "symlink parent", path: role, reason: "prompts"},
+		{name: "retry one prompt"},
+		{name: "retry all prompts"},
+		{name: "changed after preflight", path: role, reason: "checkout bytes differ"},
+		{name: "unexpected metadata after partial", path: ManifestPath, reason: "checkout metadata differs"},
+		{name: "premature exact metadata", path: ManifestPath, reason: "complete calculated merge"},
+		{name: "staged partial", path: role, reason: "index differs"},
+		{name: "committed partial", path: role, reason: "possible partial commit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			git := func(args ...string) string {
+				t.Helper()
+				out, err := gitfixture.Command(t, "", append([]string{"-C", root}, args...)...).CombinedOutput()
+				if err != nil {
+					t.Fatalf("git %v: %v (%s)", args, err, out)
+				}
+				return string(out)
+			}
+			write := func(path, data string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(root, path), []byte(data), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := func(path string) string {
+				t.Helper()
+				data, err := os.ReadFile(filepath.Join(root, path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(data)
+			}
+			git("init", "-q", "-b", "main")
+			if _, err := InitRepository(InitOptions{RepoRoot: root}); err != nil {
+				t.Fatal(err)
+			}
+			var oldMeta, newMeta manifest
+			if err := json.Unmarshal([]byte(read(ManifestPath)), &oldMeta); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(read(ManifestPath)), &newMeta); err != nil {
+				t.Fatal(err)
+			}
+			oldMeta.ScaffoldRevision = 0
+			merged, owners := map[string]string{}, map[string]string{}
+			for _, path := range paths {
+				upstream := read(path)
+				rest := upstream[strings.IndexByte(upstream, '\n'):]
+				prior := "Prior template heading" + rest
+				oldMeta.Files[path] = digest([]byte(prior))
+				write(path, prior)
+				owners[path] = prior + "\nOwner-specific instructions.\n"
+				merged[path] = upstream + "\nOwner-specific instructions.\n"
+			}
+			if tc.name == "unknown base" {
+				oldMeta.Files[role] = digest([]byte("other template"))
+				write("different-path.md", "other template")
+			}
+			data, err := oldMeta.encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(ManifestPath, string(data))
+			write("unrelated.txt", "baseline")
+			git("add", ".")
+			git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "old managed prompts")
+			for _, path := range paths {
+				write(path, owners[path])
+			}
+			if tc.name == "overlap" {
+				write(role, strings.Replace(owners[role], "Prior template heading", "Conflicting owner heading", 1))
+			}
+			switch tc.name {
+			case "invalid metadata":
+				write(ManifestPath, "{")
+			case "duplicate metadata":
+				write(ManifestPath, strings.Replace(string(data), `"version": 1`, `"version": 2, "version": 1`, 1))
+			}
+			if err := os.Chmod(filepath.Join(root, role), 0o775); err != nil {
+				t.Fatal(err)
+			}
+			git("add", ".")
+			git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "owner changes")
+			write("unrelated.txt", "staged")
+			git("add", "unrelated.txt")
+			write("unrelated.txt", "unstaged")
+			switch tc.name {
+			case "dirty manifest", "staged manifest":
+				write(ManifestPath, "{}")
+			case "dirty prompt", "staged prompt":
+				write(role, "pending local prompt")
+			case "unmerged":
+				row := strings.Fields(git("ls-files", "--stage", "--", role))
+				indexInfo := filepath.Join(root, "index-info")
+				write("index-info", fmt.Sprintf("0 %s\t%s\n%s %s 2\t%s\n", strings.Repeat("0", len(row[1])), role, row[0], row[1], role))
+				f, err := os.Open(indexInfo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				cmd := gitfixture.Command(t, "", "-C", root, "update-index", "--index-info")
+				cmd.Stdin = f
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("set unmerged index: %v (%s)", err, out)
+				}
+			case "symlink":
+				if err := os.Remove(filepath.Join(root, role)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("tester.md", filepath.Join(root, role)); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink parent":
+				if err := os.Rename(filepath.Join(root, ".swarm/prompts"), filepath.Join(root, "moved-prompts")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("../moved-prompts", filepath.Join(root, ".swarm/prompts")); err != nil {
+					t.Fatal(err)
+				}
+			case "retry one prompt", "retry all prompts", "staged partial", "committed partial", "unexpected metadata after partial":
+				write(role, merged[role])
+				if tc.name == "retry all prompts" {
+					write(variant, merged[variant])
+				}
+				if tc.name == "unexpected metadata after partial" {
+					write(ManifestPath, "{}")
+				}
+			case "premature exact metadata":
+				data, err := newMeta.encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(ManifestPath, string(data))
+			case "changed after preflight":
+				// Simulate an edit between recording the snapshot and the next write.
+				g, err := openPromptGit(t.Context(), root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				index, err := g.index()
+				if err != nil {
+					t.Fatal(err)
+				}
+				safe, err := safefs.Open(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer safe.Close()
+				s, err := g.snapshot(safe, index, role)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(role, merged[role]+"unexpected bytes")
+				if err := g.recheck(safe, []promptSnapshot{s}); err == nil || !strings.Contains(err.Error(), "changed during prompt merge") {
+					t.Fatalf("recheck returned %v", err)
+				}
+			}
+			if tc.name == "committed partial" {
+				git("add", "--", role)
+				git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "partial upgrade", "--", role)
+			}
+			if strings.HasPrefix(tc.name, "staged ") {
+				git("add", "--", tc.path)
+			}
+			indexBefore := git("ls-files", "--stage")
+			statusBefore := git("status", "--porcelain")
+			fileDiff := git("diff", "--no-ext-diff", "--binary")
+			opts := InitOptions{RepoRoot: root, MergePrompts: true, DryRun: true}
+			preview, err := InitRepository(opts)
+			if err != nil || git("status", "--porcelain") != statusBefore || git("diff", "--no-ext-diff", "--binary") != fileDiff || git("ls-files", "--stage") != indexBefore {
+				t.Fatalf("preview changed fixture or failed: %v", err)
+			}
+			if tc.name == "disjoint" {
+				for _, d := range preview.PromptMerges {
+					if d.Path == role || d.Path == variant {
+						if d.Status != "proposed" || !strings.Contains(d.Patch, "-Prior template heading") || strings.Contains(d.Patch, "+Owner-specific") ||
+							!strings.Contains(d.Combined, "+Owner-specific") || !strings.Contains(d.Combined, "-Prior template heading") {
+							t.Fatalf("incorrect diff: %+v", d)
+						}
+					}
+				}
+			}
+			opts.DryRun = false
+			res, err := InitRepository(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if git("ls-files", "--stage") != indexBefore || read("unrelated.txt") != "unstaged" {
+				t.Fatal("changed the index or unrelated work")
+			}
+			if tc.reason != "" {
+				var matched bool
+				for _, d := range res.PromptMerges {
+					if d.Path == tc.path && d.Status == "manual" && strings.Contains(d.Reason, tc.reason) && d.Patch == "" && d.Combined == "" {
+						matched = true
+					}
+				}
+				if !matched || len(res.UpdatedFiles) != 0 || git("status", "--porcelain") != statusBefore || git("diff", "--no-ext-diff", "--binary") != fileDiff {
+					t.Fatalf("manual merge was unsafe: %+v", res)
+				}
+				return
+			}
+			for _, path := range paths {
+				if got := read(path); got != merged[path] {
+					t.Fatalf("%s: got %q, want %q", path, got, merged[path])
+				}
+			}
+			if info, err := os.Stat(filepath.Join(root, role)); err != nil || info.Mode().Perm() != 0o775 {
+				t.Fatalf("role mode changed: %v %v", info, err)
+			}
+			expectedMeta, err := newMeta.encode()
+			if err != nil || read(ManifestPath) != string(expectedMeta) {
+				t.Fatalf("unexpected manifest after merge: %v", err)
+			}
+			repeat, err := InitRepository(opts)
+			if err != nil || len(repeat.UpdatedFiles) != 0 {
+				t.Fatalf("repeat: %+v, %v", repeat, err)
+			}
+			for _, d := range repeat.PromptMerges {
+				if d.Status == "manual" || d.Patch != "" || d.Combined != "" {
+					t.Fatalf("repeat emitted %+v", d)
+				}
 			}
 		})
 	}

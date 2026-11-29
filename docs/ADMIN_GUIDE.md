@@ -39,6 +39,7 @@ See the [required policy](../.swarm/validation/required-checks.yaml) for the exa
 A repository with years of history, its own CI, and an established `AGENTS.md` deserves a gentler start than a fresh scaffold. Two tools help:
 
 - **Preview first.** `swarm repo init --dry-run --verbose` lists every file init would create, update, or keep, with diffs for files that already exist, and writes nothing. Add `--json` for a machine-readable report.
+- **Carry custom role prompts forward.** With your prompt edits committed, run `swarm repo init --merge-prompts --dry-run` to compare the proposal with both your committed prompt and its prior managed template. Run `swarm repo init --merge-prompts` to apply clean proposals. An overlap, an unavailable prior template, or pending changes to a managed path call for a manual decision before apply. Review and commit the prompt and manifest diff, then run `swarm repo doctor` to check whether WorkUnits pinned to earlier guidance need a refresh.
 - **Onboard with your coding agent.** `swarm repo onboard` prints a guide any harness can follow, so it works before SwarmOS has written a single file:
 
   ```bash

@@ -332,6 +332,11 @@ func (o *RootOptions) normalizeCoordinatorRoot(cmd *cobra.Command) error {
 	if top.Name() == "repo" && cmd.Name() == "validate" {
 		return nil // Validates the selected checkout itself, not coordinator state.
 	}
+	if top.Name() == "repo" && cmd.Name() == "init" {
+		if merge, _ := cmd.Flags().GetBool("merge-prompts"); merge {
+			return nil // Merges the selected checkout's committed prompt guidance.
+		}
+	}
 	o.invokingCheckout = ""
 	selected := o.resolveRepoRoot()
 	root, redirected, err := workspace.ResolveCoordinatorRoot(cmd.Context(), selected)

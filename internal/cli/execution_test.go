@@ -756,6 +756,9 @@ func TestWorkPromptScaffoldAdvisory(t *testing.T) {
 			f.must(t, "issue", "approve", n)
 			currentBase := f.state(t, issue).BaseSHA
 			write(path, []byte(checkoutMarker))
+			// A current template digest identifies a known customization. Give
+			// this checkout-only edit an unknown template to exercise manual review.
+			write(metaPath, []byte(fmt.Sprintf(`{"version":1,"files":{%q:"%x"}}`, prompt, sha256.Sum256([]byte("unknown prior template")))))
 			report = preview()
 			if report == nil || report.Checkout.Status != "manual-review" || report.Approved.Status != "current" || report.ApprovedSHA != currentBase ||
 				strings.Contains(strings.Join(report.NextActions, " "), "swarm issue approve") {
@@ -784,7 +787,11 @@ func TestWorkPromptScaffoldAdvisory(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(f.root, prompt), []byte("# Older approved prompt"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		prGit(t, f.root, "add", prompt)
+		metadata := fmt.Sprintf(`{"version":1,"files":{%q:"%x"}}`, prompt, sha256.Sum256([]byte("unknown prior template")))
+		if err := os.WriteFile(filepath.Join(f.root, harness.ManifestPath), []byte(metadata), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		prGit(t, f.root, "add", prompt, harness.ManifestPath)
 		prGit(t, f.root, "commit", "-m", "Older scaffold")
 		issue := f.create(t, "agent")
 		n := strconv.Itoa(issue)

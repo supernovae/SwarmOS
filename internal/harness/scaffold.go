@@ -239,7 +239,8 @@ type InitOptions struct {
 	// and default branch; empty means origin.
 	UpstreamRemote string
 	// DryRun reports what init would do without writing anything.
-	DryRun bool
+	DryRun       bool
+	MergePrompts bool
 }
 
 type InitResult struct {
@@ -262,9 +263,11 @@ type InitResult struct {
 	RemovedFiles []string
 	// Diffs maps each existing file a dry run would change or keep to a
 	// unified diff from its current content to what this version generates.
-	Diffs    map[string]string
-	Stack    StackProfile
-	Warnings []string
+	Diffs                map[string]string
+	Stack                StackProfile
+	Warnings             []string
+	PromptMerges         []PromptMergeDecision
+	PromptMergeSuggested bool
 }
 
 // CoordinatorWorkflowPath is the opt-in fork coordinator workflow. Once a
@@ -275,6 +278,16 @@ const CoordinatorWorkflowPath = ".github/workflows/swarm-fork-coordinator.yml"
 const ArchiveWorkflowPath = ".github/workflows/swarm-archive.yml"
 
 func InitRepository(opts InitOptions) (*InitResult, error) {
+	if opts.MergePrompts {
+		if opts.Force || opts.SwarmVersion != "" || opts.TemplateDir != "" || opts.ForkCoordinator || opts.Archive {
+			return nil, fmt.Errorf("--merge-prompts cannot be combined with other scaffold generation options")
+		}
+		root := opts.RepoRoot
+		if root == "" {
+			root = "."
+		}
+		return mergePromptScaffold(root, opts.DryRun)
+	}
 	if opts.SwarmVersion != "" {
 		if err := ValidateSwarmVersionPin(opts.SwarmVersion); err != nil {
 			return nil, err
@@ -913,6 +926,7 @@ func RunDoctorWithRunner(repoRoot string, checkGitHubAuth bool, run DoctorRunner
 			check.Status = "WARN"
 			check.Detail = strings.Join(append([]string{check.Detail}, assessment.CheckoutActions()...), " ")
 		}
+		check.Detail += " " + trackedPromptScaffoldDetail(repoRoot)
 		return check
 	}))
 

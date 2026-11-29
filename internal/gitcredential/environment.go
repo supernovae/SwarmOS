@@ -231,6 +231,22 @@ func ObservationCommand(ctx context.Context, root string, args ...string) (*exec
 	if len(args) == 4 && args[0] == "ls-tree" && args[1] == "-r" && args[2] == "-z" && args[3] == "HEAD" {
 		valid = true
 	}
+	if len(args) == 6 && args[0] == "ls-tree" && args[1] == "-r" && args[2] == "-z" && observationOID(args[3]) && args[4] == "--" && observationPromptPath(args[5]) {
+		valid = true
+	}
+	if len(args) == 3 && args[0] == "cat-file" && args[1] == "blob" && observationOID(args[2]) {
+		valid = true
+	}
+	if len(args) == 6 && args[0] == "rev-list" && args[1] == "--full-history" && args[2] == "--max-count=256" && observationOID(args[3]) && args[4] == "--" && observationPromptPath(args[5]) {
+		valid = true
+	}
+	if len(args) == 6 && args[0] == "ls-files" && args[1] == "--stage" && args[2] == "-z" && args[3] == "--" && args[4] == ".swarm/managed.json" && args[5] == ".swarm/prompts" {
+		valid = true
+	}
+	if len(args) == 5 && args[0] == "merge-file" && args[1] == "-p" && args[2] == "owner" && args[3] == "base" && args[4] == "upstream" {
+		valid = true
+	}
+
 	if !valid {
 		return nil, fmt.Errorf("unsupported local Git observation")
 	}
@@ -238,6 +254,23 @@ func ObservationCommand(ctx context.Context, root string, args ...string) (*exec
 	cmd.Dir = root
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_CONFIG_COUNT=4", "GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_VALUE_0=" + os.DevNull, "GIT_CONFIG_KEY_1=core.fsmonitor", "GIT_CONFIG_VALUE_1=false", "GIT_CONFIG_KEY_2=gc.auto", "GIT_CONFIG_VALUE_2=0", "GIT_CONFIG_KEY_3=maintenance.auto", "GIT_CONFIG_VALUE_3=false"}
 	return cmd, nil
+}
+
+func observationOID(value string) bool {
+	if len(value) != 40 && len(value) != 64 {
+		return false
+	}
+	return strings.Trim(value, "0123456789abcdef") == ""
+}
+
+func observationPromptPath(path string) bool {
+	if path == ".swarm/managed.json" {
+		return true
+	}
+	name, ok := strings.CutPrefix(path, ".swarm/prompts/")
+	name, markdown := strings.CutSuffix(name, ".md")
+	name = strings.TrimPrefix(name, "variants/")
+	return ok && markdown && name != "" && strings.Trim(name, "abcdefghijklmnopqrstuvwxyz.-") == ""
 }
 
 // RemoteVerificationDeferred is the reason a local-only inspection gives for

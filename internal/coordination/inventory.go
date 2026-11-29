@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/supernovae/swarmos/internal/gitcredential"
 	"github.com/supernovae/swarmos/internal/safefs"
@@ -137,22 +138,34 @@ func (s *GitStore) LoadInventoryObject(ctx context.Context, sha string, reserve 
 // InventoryParent reads a single raw CAS commit. It ignores replace refs
 // and shallow traversal metadata and verifies the object against its pinned ID.
 func (s *GitStore) InventoryParent(ctx context.Context, sha string, reserve func(int64) error) (string, error) {
+	metadata, err := s.InventoryCommit(ctx, sha, reserve)
+	return metadata.Parent, err
+}
+
+// InventoryCommitMetadata contains the parent and optional committer date of a pinned ledger commit.
+type InventoryCommitMetadata struct {
+	Parent      string
+	CommittedAt time.Time
+}
+
+// InventoryCommit reads and verifies a pinned ledger commit without reading its state.
+func (s *GitStore) InventoryCommit(ctx context.Context, sha string, reserve func(int64) error) (InventoryCommitMetadata, error) {
 	const limit = 64 << 10
 	if !inventorySHA(sha) || reserve == nil {
-		return "", fmt.Errorf("invalid inventory object identity")
+		return InventoryCommitMetadata{}, fmt.Errorf("invalid inventory object identity")
 	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd, err := gitcredential.ObservationCommand(child, s.root, "cat-file", "commit", sha)
 	if err != nil {
-		return "", err
+		return InventoryCommitMetadata{}, err
 	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", err
+		return InventoryCommitMetadata{}, err
 	}
 	if err = cmd.Start(); err != nil {
-		return "", err
+		return InventoryCommitMetadata{}, err
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(out, limit+1))
 	if readErr != nil || len(raw) > limit {
@@ -160,13 +173,13 @@ func (s *GitStore) InventoryParent(ctx context.Context, sha string, reserve func
 	}
 	waitErr := cmd.Wait()
 	if err := reserve(int64(len(raw))); err != nil {
-		return "", err
+		return InventoryCommitMetadata{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return InventoryCommitMetadata{}, err
 	}
 	if readErr != nil || waitErr != nil || len(raw) > limit {
-		return "", fmt.Errorf("raw inventory commit unavailable")
+		return InventoryCommitMetadata{}, fmt.Errorf("raw inventory commit unavailable")
 	}
 	var digest hash.Hash = sha1.New()
 	if len(sha) == 64 {
@@ -175,27 +188,35 @@ func (s *GitStore) InventoryParent(ctx context.Context, sha string, reserve func
 	fmt.Fprintf(digest, "commit %d%c", len(raw), 0)
 	digest.Write(raw)
 	if hex.EncodeToString(digest.Sum(nil)) != sha {
-		return "", fmt.Errorf("inventory commit hash mismatch")
+		return InventoryCommitMetadata{}, fmt.Errorf("inventory commit hash mismatch")
 	}
 	headers, _, ok := bytes.Cut(raw, []byte("\n\n"))
 	if !ok {
-		return "", fmt.Errorf("invalid inventory commit headers")
+		return InventoryCommitMetadata{}, fmt.Errorf("invalid inventory commit headers")
 	}
 	tree, headers, _ := bytes.Cut(headers, []byte("\n"))
 	treeID, ok := strings.CutPrefix(string(tree), "tree ")
 	if !ok || len(treeID) != len(sha) || !inventorySHA(treeID) {
-		return "", fmt.Errorf("invalid inventory tree")
+		return InventoryCommitMetadata{}, fmt.Errorf("invalid inventory tree")
 	}
-	parent := ""
+	var metadata InventoryCommitMetadata
 	for _, line := range bytes.Split(headers, []byte("\n")) {
 		if id, ok := strings.CutPrefix(string(line), "parent "); ok {
-			if parent != "" || len(id) != len(sha) || !inventorySHA(id) {
-				return "", fmt.Errorf("invalid inventory parent")
+			if metadata.Parent != "" || len(id) != len(sha) || !inventorySHA(id) {
+				return InventoryCommitMetadata{}, fmt.Errorf("invalid inventory parent")
 			}
-			parent = id
+			metadata.Parent = id
+		}
+		if committer, ok := strings.CutPrefix(string(line), "committer "); ok {
+			fields := strings.Fields(committer)
+			if len(fields) >= 2 {
+				if seconds, err := strconv.ParseInt(fields[len(fields)-2], 10, 64); err == nil {
+					metadata.CommittedAt = time.Unix(seconds, 0).UTC()
+				}
+			}
 		}
 	}
-	return parent, nil
+	return metadata, nil
 }
 
 func decodeInventory(ctx context.Context, r io.Reader, max int64, reserve func(int64) error, decoders []InventoryDecoder) ([]byte, error) {

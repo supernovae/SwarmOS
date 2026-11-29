@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -250,7 +251,7 @@ func TestWeeklyReportDatesAndMissingStore(t *testing.T) {
 	}
 }
 
-func weeklyGitHubFixture(t *testing.T) (string, tracker.Tracker, *[]string) {
+func weeklyGitHubFixture(t *testing.T, coverage ...string) (string, tracker.Tracker, *[]string) {
 	t.Helper()
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -316,6 +317,16 @@ func weeklyGitHubFixture(t *testing.T) (string, tracker.Tracker, *[]string) {
 	bodies[5] = commit(issue)
 	bodies[6] = strings.Repeat("f", 40)
 
+	mode := ""
+	if len(coverage) > 0 {
+		mode = coverage[0]
+	}
+	if mode == "history_incomplete" {
+		for range 32 {
+			bodies[4] = commit(base(4))
+		}
+	}
+
 	var calls []string
 	transport := weeklyTransport(func(req *http.Request) (*http.Response, error) {
 		calls = append(calls, req.URL.Path+"?"+req.URL.RawQuery)
@@ -328,12 +339,22 @@ func weeklyGitHubFixture(t *testing.T) (string, tracker.Tracker, *[]string) {
 		switch req.URL.Path {
 		case "/repos/octo/swarm/git/matching-refs/heads/swarm-state/":
 			refs := []any{}
-			for _, n := range []int{1, 2, 4, 5, 6} {
+			numbers := []int{1, 2, 4, 5, 6}
+			if mode != "" {
+				numbers = []int{4}
+				if mode == "ledger unavailable" {
+					numbers = []int{6}
+				}
+			}
+			for _, n := range numbers {
 				refs = append(refs, map[string]any{"ref": fmt.Sprintf("refs/heads/swarm-state/issue-%d", n), "object": map[string]string{"sha": bodies[n], "type": "commit"}})
 			}
 			payload = refs
 		case "/repos/octo/swarm/git/matching-refs/swarm/state/":
-			payload = []any{map[string]any{"ref": "refs/swarm/state/issue-3", "object": map[string]string{"sha": bodies[3], "type": "commit"}}}
+			payload = []any{}
+			if mode == "" {
+				payload = []any{map[string]any{"ref": "refs/swarm/state/issue-3", "object": map[string]string{"sha": bodies[3], "type": "commit"}}}
+			}
 		case "/repos/octo/swarm/issues/1", "/repos/octo/swarm/issues/2", "/repos/octo/swarm/issues/3", "/repos/octo/swarm/issues/4", "/repos/octo/swarm/issues/5":
 			number, _ := strconv.Atoi(filepath.Base(req.URL.Path))
 			if number == 5 {
@@ -344,6 +365,14 @@ func weeklyGitHubFixture(t *testing.T) (string, tracker.Tracker, *[]string) {
 			rec.WriteHeader(http.StatusNotFound)
 			payload = map[string]string{"message": privateWeekly}
 		case "/repos/octo/swarm/pulls":
+			if mode != "" {
+				payload = []any{}
+				if mode == "PR unavailable" {
+					rec.WriteHeader(http.StatusNotFound)
+					payload = map[string]string{"message": privateWeekly}
+				}
+				break
+			}
 			if req.URL.Query().Get("sort") != "updated" {
 				t.Errorf("unexpected sort %s", req.URL)
 			}
@@ -404,7 +433,7 @@ func TestWeeklyReportGitHubReadOnly(t *testing.T) {
 			}
 		}
 	}
-	if len(*calls) != 20 || !reflect.DeepEqual(before, weeklyTree(t, root)) {
+	if len(*calls) != 18 || !reflect.DeepEqual(before, weeklyTree(t, root)) {
 		t.Fatal(*calls, "report changed checkout or made unexpected requests")
 	}
 }
@@ -425,10 +454,10 @@ func TestWeeklyReportFormats(t *testing.T) {
 		t.Fatal(md, output)
 	}
 	rows := weeklyMetricRows(t, md)
-	want := [][3]int{{1, 3, 2}, {1, 4, 0}, {1, 4, 0}, {1, 1, 0}, {1, 1, 0}, {0, 1, 1}}
+	want := [][3]string{{"1", "3", "2"}, {"1", "4", "Not observable"}, {"1", "4", "Not observable"}, {"1", "1", "Not observable"}, {"1", "1", "Not observable"}, {"Not observable", "1", "1"}}
 	for i, m := range report.Metrics {
-		values := [3]int{*m.Count, *m.Denominator, *m.Unknown}
-		row := []string{m.Unit, strconv.Itoa(values[0]), strconv.Itoa(values[1]), m.DenominatorUnit, strconv.Itoa(values[2])}
+		values := [3]string{weeklyTestValue(m.Count), weeklyTestValue(m.Denominator), weeklyTestValue(m.Unknown)}
+		row := []string{m.Unit, values[0], values[1], m.DenominatorUnit, values[2]}
 		if values != want[i] || !reflect.DeepEqual(row, rows[m.Name]) {
 			t.Fatalf("metric %#v (%v) and row %v", m, values, rows[m.Name])
 		}
@@ -445,5 +474,58 @@ func TestWeeklyReportFormats(t *testing.T) {
 	row := fmt.Sprintf("%s | %s | %s | %s | %d | %d | %t", group.Role, group.Harness, group.Model, group.Policy, group.Count, group.Denominator, group.SmallSample)
 	if !strings.Contains(md, "\n"+row+"\n") {
 		t.Fatal(md)
+	}
+}
+
+func weeklyTestValue(n *int) string {
+	if n == nil {
+		return "Not observable"
+	}
+	return strconv.Itoa(*n)
+}
+
+func TestWeeklyReportEmptyFormats(t *testing.T) {
+	for _, tc := range []struct {
+		mode, code   string
+		merges, runs string
+	}{
+		{"complete", "", "0", "0"},
+		{"PR unavailable", "pr_inventory_incomplete", "Not observable", "0"},
+		{"ledger unavailable", "history_object_unavailable", "Not observable", "Not observable"},
+		{"history_incomplete", "history_incomplete", "Not observable", "Not observable"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			root, tr, _ := weeklyGitHubFixture(t, tc.mode)
+			before := weeklyTree(t, root)
+			md, err := weeklyRunCLI(t, root, tr, "--week", "2024-12-30")
+			if err != nil {
+				t.Fatal(err)
+			}
+			output, err := weeklyRunCLI(t, root, tr, "--week", "2024-12-30", "--json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := weeklyDecode(t, output)
+			rows := weeklyMetricRows(t, md)
+			for _, metric := range []struct {
+				index int
+				want  string
+			}{{0, tc.merges}, {3, tc.runs}} {
+				m := report.Metrics[metric.index]
+				if got := weeklyTestValue(m.Count); got != metric.want || rows[m.Name][1] != metric.want {
+					t.Errorf("%s count in JSON = %s, Markdown = %v, want %s", m.Name, got, rows[m.Name], metric.want)
+				}
+			}
+			if tc.code == "" {
+				if len(report.Coverage) != 0 {
+					t.Fatal(report.Coverage)
+				}
+			} else if !slices.Contains(report.Coverage, tc.code) || !strings.Contains(md, "- "+tc.code+"\n") {
+				t.Fatal(md, output)
+			}
+			if !reflect.DeepEqual(before, weeklyTree(t, root)) {
+				t.Fatal("report changed checkout")
+			}
+		})
 	}
 }

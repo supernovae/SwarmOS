@@ -1220,5 +1220,31 @@ func TestNativeFailureCause(t *testing.T) {
 		if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
 			t.Fatal("payload executed")
 		}
+		if path := os.Getenv("SWARM_NATIVE_CAUSE_RESULT"); path != "" {
+			// The validation test reads this private fixture file. Only the
+			// launcher error supplies the cause and exit status.
+			result := struct {
+				PreExec  bool
+				ExitCode *int
+				Stdout   string
+				Stderr   string
+			}{
+				PreExec: errors.Is(err, ErrNativePreExec),
+				Stdout:  out.String(),
+				Stderr:  diagnostics.String(),
+			}
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				code := exitErr.ExitCode()
+				result.ExitCode = &code
+			}
+			data, err := json.Marshal(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
 	})
 }

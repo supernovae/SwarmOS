@@ -2,6 +2,7 @@ package validation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1529,4 +1531,62 @@ func TestRequiredCheckInfrastructureCause(t *testing.T) {
 			}
 		})
 	}
+	t.Run("real_launch", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("native control-pipe fixture requires Linux")
+		}
+		path := filepath.Join(t.TempDir(), "native-cause.json")
+		cmd := exec.CommandContext(t.Context(), "go", "test", "-count=1", "-run", "^TestNativeFailureCause$/^launch$", "../sandbox")
+		cmd.Env = append(os.Environ(), "SWARM_NATIVE_CAUSE_RESULT="+path)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("native launch fixture: %v\n%s", err, out)
+		}
+		var launch struct {
+			PreExec  bool
+			ExitCode *int
+			Stdout   string
+			Stderr   string
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &launch); err != nil {
+			t.Fatal(err)
+		}
+		if !launch.PreExec {
+			t.Fatal("launcher did not report a typed pre-exec cause")
+		}
+
+		// Recreate the typed error from the fixture's structured evidence.
+		// Output is forwarded separately and never used to infer the cause.
+		var runErr error = sandbox.ErrNativePreExec
+		wantCode := 1
+		if launch.ExitCode != nil {
+			wantCode = *launch.ExitCode
+			script := `exit "$1"`
+			if wantCode == -1 {
+				script = `kill -KILL "$$"`
+			}
+			err := exec.CommandContext(t.Context(), "sh", "-c", script, "exit-fixture", strconv.Itoa(wantCode)).Run()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != wantCode {
+				t.Fatalf("could not reproduce helper exit %d: %v", wantCode, err)
+			}
+			runErr = errors.Join(runErr, exitErr)
+		}
+		r := &checkRunner{worktree: t.TempDir(), home: t.TempDir(), runCommand: func(_ context.Context, _ string, _ time.Duration, stdout, stderr io.Writer) error {
+			io.WriteString(stdout, launch.Stdout)
+			io.WriteString(stderr, launch.Stderr)
+			return runErr
+		}}
+		got, err := r.runCheck(t.Context(), "native", "fixture", time.Minute, nil)
+		if !errors.Is(err, sandbox.ErrNativePreExec) || !got.InfrastructureError || got.ExitCode != wantCode {
+			t.Fatalf("classification: %+v %v", got, err)
+		}
+		const line = "[swarm: infrastructure cause: native pre-exec handshake]"
+		if !strings.HasSuffix(got.Output, line+"\n") || !strings.HasSuffix(got.OutputTail, line) {
+			t.Fatalf("missing native cause in output %q or tail %q", got.Output, got.OutputTail)
+		}
+	})
 }

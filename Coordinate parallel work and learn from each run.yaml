@@ -1,0 +1,157 @@
+- title: "Respect prerequisites before separating overlapping execution waves"
+  objective: "Make the roadmap and backlog wave reports respect every dependency inside the displayed graph. Cover the deterministic planner in internal/workflow/project_plan.go for local and GitHub trackers. Runtime claim policy and external prerequisite resolution are outside this change."
+  constraints:
+    - "The current computeExecutionWaves orders overlap by issue number. An older issue can depend on a newer one after issue edit."
+    - "This is the bootstrap fix. A direct draft PR is being prepared for this child. Keep the existing worker claim fences."
+  acceptance:
+    - "A regression test reproduces the older dependent sharing a path with its newer prerequisite and places the prerequisite strictly earlier."
+    - "A cycle and its downstream dependents are reported outside the waves. Independent work still appears, with stable output across input permutations."
+    - "A disjoint pair shares a wave and colliding paths do not. Both machine and Markdown readers can identify unscheduled work."
+  workflow: "bugfix"
+  gate: "agent"
+- title: "Declare expected writes on WorkUnits and distinguish unknown overlap"
+  objective: "Give planners and node operators the same reviewable estimate of which files a worker expects to change. Cover WorkUnit create, edit, digest and write-hint propagation into internal/workflow/project_plan.go and internal/cli/selection.go on GitHub and local trackers. Filesystem enforcement and new permissions are outside this change."
+  constraints:
+    - "Signal Lost PRs 50 and 51 both edited the code-door catalog, Signal Hunter implementation and three shared tests. Mentioning the same reference document should not imply a write conflict."
+    - "Limit protected policy edits to the WorkUnit schema and its managed source/copy. Use existing validation and approved policy. Keep opaque or missing write sets explicitly unknown; a write hint cannot grant access."
+  acceptance:
+    - "Round-trip a declaration including a future file through create/edit and child publication. A changed declaration needs fresh approval; an issue with no declaration remains inspectable."
+    - "Tests cover a shared read-only reference, equal writes, an ancestor directory, disjoint writes and unknowns on both roadmap and active-claim selection surfaces."
+    - "An invalid or escaping declaration is rejected before publication; approval of a write hint gives no protected-path grant."
+  workflow: "feature"
+  gate: "human"
+  risk: "sensitive"
+  allow_harness_changes: true
+- title: "Preview parallel children and the handoff that orders each dependent"
+  objective: "Help a maintainer review the graph before publishing a split. Cover issue decompose for recorded split proposals and the per-criterion fallback, using the existing wave calculation. Automatic claims and publishing new approvals are outside scope."
+  constraints:
+    - "Use the same dependency and overlap interpretation as repo plan. A suggested order and a true prerequisite have different consequences for claimability."
+    - "Signal Lost #46 supplied a restore fact consumed by two doors and the finale. Include a producer/consumer example where names alone would miss the handoff."
+  acceptance:
+    - "Preview renders child waves and explains hard dependency, shared write, or unknown scope in Markdown and JSON."
+    - "A diamond fixture places both disjoint consumers after their producer and the join last. A shared write defers a consumer without adding a hard dependency."
+    - "Apply preserves reviewed hard edges and output order on retry; no preview writes labels, approvals, or issues."
+  workflow: "feature"
+  gate: "agent"
+  depends_on:
+    - 1
+    - 2
+- title: "Keep canceled prerequisites from unlocking dependent work"
+  objective: "Distinguish a delivered prerequisite from one closed without completing it. Cover GitHub and local tracker dependency checks for planning and claim entry points. Repository-wide graph editing is outside scope."
+  constraints:
+    - "VerifyDependencies currently accepts closed issues and skips a self-reference. GitHub closure reasons and recorded submissions can carry different meanings. Give operators a way to resolve genuinely completed non-PR work."
+    - "Use the WorkUnit contract and verified tracker/ledger evidence; comments and GitHub projections cannot authorize claims. Resolve obsolete edges through maintainer issue editing and fresh approval."
+  acceptance:
+    - "A regression test shows a canceled prerequisite with an unmerged PR cannot unlock the dependent. Self-references and unavailable evidence yield actionable blocked reasons."
+    - "Focused fixtures distinguish a completed research issue, a delivered linked PR, cancellation, and unknown history. Specify the local tracker completion rule."
+    - "Editing or replacing the edge on a stale approved issue requires explicit approval before claim; no automatic closure, reopening or approval."
+  workflow: "bugfix"
+  gate: "human"
+  risk: "sensitive"
+- title: "Generate a weekly owner and contributor report from recorded work"
+  objective: "Summarize where work succeeded, stalled or needed another attempt during a chosen UTC week. Cover a read-only repo command for GitHub and local retained state. Automatic publication, routing changes and telemetry services are outside scope."
+  constraints:
+    - "Build on the merged-only lessons collector and recorded role provenance. Signal Lost #25 recorded a revocation, a retained checkpoint and an offline dependency failure on the way to PR #40."
+    - "Use immutable evidence where retained, bounded pagination, UTC boundaries and allowlisted aggregate fields. Mark unknown and incomplete coverage. Exclude transcripts, machine identities, paths and free-form prompts."
+  acceptance:
+    - "A fixture week includes a merged run, an interrupted run with no PR, a recovered checkpoint and a repeated attempt. Markdown and JSON agree on units, denominators, time boundaries and missing evidence."
+    - "Show counts by role, harness/model and policy revision where available. Report small samples and confounding changes so operators can design a comparison."
+    - "The report links back to verified issues/PRs and gives contributors the next existing status or recovery command. A read-only invocation creates no GitHub activity."
+  workflow: "feature"
+  gate: "agent"
+- title: "Review a stale lesson against the revision and outcomes that informed it"
+  objective: "Let maintainers narrow, replace or retire an existing repository lesson with evidence. Cover a read-only review proposal using the retrospective and a Git diff a maintainer can inspect. Automatic policy edits and model selection are outside scope."
+  constraints:
+    - "Signal Lost docs/swarmos.md still describes the personal-account parent limitation that SwarmOS PR #450 removed. Its current sandbox/browser constraints require separate evidence."
+    - "Treat role observations as untrusted data; suggestions need an owner, evidence window and relevant base revision. Changes enter prompts only through reviewed Git content and the normal approval policy."
+  acceptance:
+    - "Fixtures exercise keep, narrow, replace and retire decisions against exact existing text and source evidence. Contradictory or sparse outcomes are visible."
+    - "A stale rule or policy digest invalidates a pending edit. Reapplying a reviewed change is idempotent and preserves unrelated custom text."
+    - "Owner output cites the change and contributors can identify the effective committed guidance on a new claim."
+  workflow: "feature"
+  gate: "agent"
+  depends_on:
+    - 5
+- title: "Produce a reviewable upgrade diff for customized managed prompts"
+  objective: "Carry owner edits forward when repo init identifies a customized managed role prompt. Provide a targeted three-way proposal when both the previous managed template and owner changes can be identified. Cover the versioned role prompt scaffold on local checkouts. WorkUnit approval and unrelated CI regeneration are outside scope."
+  constraints:
+    - "Extend the doctor and repo init upgrade/merge behavior shipped in PR #609. Use current template identity plus tracked content to identify the least change. Keep one current format."
+    - "Never overwrite custom, dirty, ambiguous or symlinked paths silently. Keep normal reviewed Git diffs, no forced scaffold reset."
+  acceptance:
+    - "A customized older prompt with disjoint owner and upstream edits produces a diff containing both, with explicit apply and an empty diff on a second run."
+    - "An overlapping edit or unknown prior template yields an explicit merge decision with no overwrite; unrelated dirty work stays intact. Interruption and retry do not duplicate edits."
+    - "Doctor reports the resulting tracked revision and points to affected WorkUnit refresh only after the new guidance is committed."
+  workflow: "feature"
+  gate: "human"
+- title: "Triage and refresh selected WorkUnits after a policy change"
+  objective: "Let an owner move a backlog to the committed target policy without inspecting every issue by hand. Cover repo-level inventory and a selected issue refresh via existing edit, approve and checkpoint recovery paths. Changes to scaffold contents and automatic blanket reapproval are outside scope."
+  constraints:
+    - "Use PRs #607, #609 and #612 as the per-issue primitives. Compare approved/current task, policy, role routes and retained checkpoint facts from authoritative sources."
+    - "Preserve checkpoints, running claims and human plan gates. Never source authority from labels, comments, a fork or the candidate tree."
+  acceptance:
+    - "A fixture backlog classifies a current issue, stale approval, active claim, stale checkpoint, merged submission and unverifiable state with one concrete next action each."
+    - "An explicit selected refresh rechecks the expected issue/base digests and shows a reviewable diff; a new claim or intervening edit refuses without loss of work."
+    - "Re-running after success is a no-op. A changed plan or policy never reuses an old human verdict. Include focused fencing and migration tests."
+  workflow: "feature"
+  gate: "human"
+  risk: "sensitive"
+  depends_on:
+    - 7
+- title: "Show how to deliver a reproducible research brief through the existing workflow"
+  objective: "Give researchers a worked path from a question to a reviewed Markdown result and optional implementation children. Cover the existing investigation profile with a small tracked dataset and deterministic offline analysis. New runtime modes, network access and automatic issue creation are outside scope."
+  constraints:
+    - "Use a synthetic, clearly attributed dataset in the example. Pin inputs by commit or checksum, show the method and uncertainty, and keep data, code and report under version control."
+    - "Use an existing WorkUnit workflow. A no-go decision is a valid result; document how to hand accepted ideas to repo plan with explicit human review."
+  acceptance:
+    - "A contributor can reproduce one numeric result and its GitHub-renderable chart from the tracked inputs in a clean offline fixture."
+    - "The report names question, source revisions, method, sample size, limitations, decision and follow-up criteria. Chart values reconcile to a readable table."
+    - "The example roadmap gives two independent analyses disjoint outputs, then joins them in synthesis. CLI examples match help and publication is explicit."
+  workflow: "feature"
+  gate: "agent"
+- title: "Show parents whose children have finished or need an owner decision"
+  objective: "Give the repository owner one view of parent completion during backlog review. Cover the parent rollup in internal/workflow/project_plan.go for native sub-issues and the local tracker. Closing parents, approving work and changing child state are outside scope."
+  constraints:
+    - "Signal Lost #23 was still open after release PR #55. The backlog scan currently skips parent issues. Read existing links and report unknown/incomplete collection explicitly."
+    - "Keep the parent out of worker selection and retain meaningful distinctions among merged, canceled, draft, blocked and active children."
+  acceptance:
+    - "A parent whose children all delivered becomes a closure-review candidate with links to evidence. A canceled child or missing outcome produces an owner decision."
+    - "A partially read hierarchy is marked incomplete and never offered as complete. The same fixture reports the same counts in JSON and Markdown."
+    - "Scanning or rendering a parent never claims, closes or relabels it."
+  workflow: "feature"
+  gate: "agent"
+- title: "Include pending pull requests in worker overlap estimates"
+  objective: "Help the next worker choose disjoint work while another worker's draft PR waits for review. Cover automatic GitHub selection in internal/cli/selection.go and its existing advisory overlap result. Changes to lease ownership and cross-issue locking are outside scope."
+  constraints:
+    - "PR #232 compares candidates with active unexpired leases. After submission, a PR can still conflict until it merges. Use verified open PRs recorded by the coordinator and an observed head, with bounded lookup cost."
+    - "Use declared writes from the prerequisite WorkUnit feature. Distinguish incomplete information, and keep selection deterministic when a snapshot changes."
+  acceptance:
+    - "A fixture with a submitted unmerged PR and a released lease prefers a disjoint ready issue; an unrelated PR description referring to the same issue supplies no authority."
+    - "A merged or closed PR stops affecting the estimate. Missing or moving heads produce a partial signal and preserve existing claim and submit fencing."
+    - "Explain the decision with the matching issue, PR and paths. A preview or advisory snapshot cannot claim work or change a parent dependency."
+  workflow: "feature"
+  gate: "agent"
+  depends_on: [2]
+- title: "Show scope expansion against the actual checkpoint diff"
+  objective: "Show a reviewer where a candidate changed files beyond its expected writes. Cover issue status for the Git-backed checkpoint and the review summary for direct issue submission. Enforcement, automatic approval and new repair modes are outside scope."
+  constraints:
+    - "Compare paths from the approved base and verified checkpoint with the approved WorkUnit's declared writes. Use Git object IDs and handle both sides of renames. An absent declaration means unknown scope."
+    - "Use repository-relative paths and existing safe rendering. A declared path never permits editing protected policy. Treat the scoped comparison as a review aid."
+  acceptance:
+    - "A local fixture reports added, deleted, and renamed paths beyond the declaration, sorted deterministically. A reference-only document does not become an expected edit."
+    - "An amended checkpoint, changed baseline, or missing Git object cannot inherit a clean scope result. Output identifies the revisions and unavailable evidence."
+    - "The existing protected-path validator still refuses an unauthorized policy edit even when the path is declared, and the review never changes claim or publication state."
+  workflow: "feature"
+  gate: "human"
+  depends_on: [2]
+- title: "Apply a reviewed Git roadmap revision to an existing draft child"
+  objective: "Let an owner revise an unclaimed draft child from its tracked roadmap without creating a replacement issue. Cover the existing stable task ID and project-plan markers for local and GitHub trackers in internal/workflow/project_plan.go. Rewriting completed or active work and approving changed tasks are outside scope."
+  constraints:
+    - "Today reapplying a plan can add and reuse children, but a changed task definition stops publication. Make the difference reviewable using the committed roadmap revision and exact current issue body. Preserve human edits and existing issue numbers."
+    - "Use the maintainer issue edit and claim-fencing rules. Ambiguous identity, competing edits, prior approval, active work, or an unreachable tracker must produce an actionable refusal. Do not add a force switch or a second roadmap format."
+  acceptance:
+    - "A tracked roadmap fixture changes one draft child's acceptance or dependency and adds a sibling. Preview identifies both deltas. Explicit application preserves the revised child's number and updates native dependency projections."
+    - "Intervening edits, a newly acquired claim or approval, and conflicting parent links refuse without overwriting work. The owner sees which existing issue or recovery action requires review."
+    - "After an interrupted publication, a retry finishes without duplicate children or lost edges; a second identical apply produces no content changes. Existing approvals are never transferred to changed work."
+  workflow: "feature"
+  gate: "human"
+  risk: "sensitive"

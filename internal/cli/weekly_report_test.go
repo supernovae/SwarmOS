@@ -586,7 +586,8 @@ func TestRepoReviewLessonReadOnly(t *testing.T) {
 				return stdout.String(), stderr.String(), err
 			}
 			if help, _, err := run("--help"); err != nil || !strings.Contains(help, "Path to a JSON request file") ||
-				!strings.Contains(help, "Path to a saved JSON proposal file") {
+				!strings.Contains(help, "Path to a saved JSON proposal file") ||
+				!strings.Contains(help, "--json") || !strings.Contains(help, "result and patch when rechecking") {
 				t.Fatal(help, err)
 			}
 			if statDirty {
@@ -621,11 +622,32 @@ func TestRepoReviewLessonReadOnly(t *testing.T) {
 				t.Fatal(status)
 			}
 			beforeTree := weeklyTree(t, root)
-			beforeIndex := indexBytes()
-			jsonOut, diagnostic, err := run("--request", filepath.Join(scratch, "request.json"))
-			afterIndex := indexBytes()
-			if err != nil || diagnostic != "" || !bytes.Equal(beforeIndex, afterIndex) {
-				t.Fatal("request changed the index or failed", diagnostic, err)
+			assertPrivate := func(out, diagnostic string) {
+				t.Helper()
+				for _, private := range []string{privateWeekly, root, scratch} {
+					if strings.Contains(out, private) || strings.Contains(diagnostic, private) {
+						t.Fatal("review output exposed private data")
+					}
+				}
+			}
+			runReadOnly := func(args ...string) (string, string) {
+				t.Helper()
+				beforeIndex := indexBytes()
+				out, diagnostic, err := run(args...)
+				if err != nil || !bytes.Equal(beforeIndex, indexBytes()) {
+					t.Fatalf("%v changed the index or failed: %s %v", args, diagnostic, err)
+				}
+				if !reflect.DeepEqual(beforeTree, weeklyTree(t, root)) {
+					t.Fatal("review changed checkout, refs, index or local state")
+				}
+				assertPrivate(out, diagnostic)
+				return out, diagnostic
+			}
+			requestPath := filepath.Join(scratch, "request.json")
+			defaultPreview, defaultDiagnostic := runReadOnly("--request", requestPath)
+			jsonOut, diagnostic := runReadOnly("--request", requestPath, "--json")
+			if jsonOut != defaultPreview || diagnostic != "" || defaultDiagnostic != "" {
+				t.Fatal("preview output changed with --json")
 			}
 			var proposal workflow.LessonReviewProposal
 			if err := json.Unmarshal([]byte(jsonOut), &proposal); err != nil {
@@ -634,7 +656,10 @@ func TestRepoReviewLessonReadOnly(t *testing.T) {
 			if proposal.Path != workflow.LessonsRulePath || proposal.Request.Owner != request.Owner ||
 				proposal.Request.Base != base || !proposal.Request.Retrospective.Start.Equal(request.Retrospective.Start) ||
 				!proposal.Request.Retrospective.End.Equal(request.Retrospective.End) ||
-				len(proposal.SourceExcerpts) != 1 || len(proposal.References) != 1 {
+				len(proposal.SourceExcerpts) != 1 || len(proposal.References) != 1 ||
+				proposal.SourceExcerpts[0].LessonSourceCitation != request.Sources[0] ||
+				proposal.SourceExcerpts[0].Excerpt != "- Keep custom rule." ||
+				!reflect.DeepEqual(proposal.Request.Outcomes, request.Outcomes) {
 				t.Fatalf("preview = %+v", proposal)
 			}
 			// Compare encoded metrics so that omitted values, nulls, and numeric zeros stay distinct.
@@ -656,23 +681,42 @@ func TestRepoReviewLessonReadOnly(t *testing.T) {
 				t.Fatalf("preview changed weekly report metrics or coverage: %s", jsonOut)
 			}
 			weeklyWrite(t, scratch, "proposal.json", []byte(jsonOut))
-			beforeIndex = indexBytes()
-			patch, diagnostic, err := run("--check", filepath.Join(scratch, "proposal.json"))
-			afterIndex = indexBytes()
-			if err != nil || !bytes.Equal(beforeIndex, afterIndex) || patch == "" || patch != proposal.Patch {
-				t.Fatal("check changed the index or failed", diagnostic, err)
+			proposalPath := filepath.Join(scratch, "proposal.json")
+			patch, diagnostic := runReadOnly("--check", proposalPath)
+			if patch == "" || patch != proposal.Patch {
+				t.Fatal("default check did not emit the expected patch")
+			}
+			if out, stderr := runReadOnly("--check", proposalPath, "--json=false"); out != patch || stderr != diagnostic {
+				t.Fatal("--json=false changed the default streams")
 			}
 			for _, expected := range []string{request.Owner, base, workflow.LessonsRulePath, "2024-12-30", "2025-01-06", "pr #7", other} {
 				if !strings.Contains(diagnostic, expected) {
 					t.Fatalf("missing %q in %s", expected, diagnostic)
 				}
 			}
-			if !reflect.DeepEqual(beforeTree, weeklyTree(t, root)) {
-				t.Fatal("review changed checkout, refs, index or local state")
+			assertRechecked := func(out, stderr, status, patch string) {
+				t.Helper()
+				var got workflow.LessonReviewProposal
+				if err := json.Unmarshal([]byte(out), &got); err != nil || stderr != "" {
+					t.Fatalf("expected one JSON proposal and quiet stderr: %v %s", err, stderr)
+				}
+				want := proposal
+				want.Status, want.Patch = status, patch
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("unexpected rechecked proposal: %s", out)
+				}
 			}
+			out, stderr := runReadOnly("--check", proposalPath, "--json")
+			assertRechecked(out, stderr, "pending", patch)
+			tampered := proposal
+			tampered.Patch = "unverified saved patch"
+			weeklyWrite(t, scratch, "proposal.json", tampered)
+			out, stderr = runReadOnly("--check", proposalPath, "--json")
+			assertRechecked(out, stderr, "pending", patch)
 			if statDirty {
+				beforeIndex := indexBytes()
 				if status := gitfixture.Run(t, root, "status", "--porcelain", "--", ".swarm"); status != "" ||
-					bytes.Equal(afterIndex, indexBytes()) {
+					bytes.Equal(beforeIndex, indexBytes()) {
 					t.Fatal("plain status did not refresh the index of this clean fixture", status)
 				}
 			}
@@ -685,6 +729,13 @@ func TestRepoReviewLessonReadOnly(t *testing.T) {
 			if err != nil || string(got) != "- "+replacement+"\n" {
 				t.Fatal(string(got), err)
 			}
+			beforeTree = weeklyTree(t, root)
+			out, stderr = runReadOnly("--check", proposalPath, "--json")
+			assertRechecked(out, stderr, "already present", "")
+			weeklyWrite(t, root, other, []byte("- Unrelated policy drift.\n"))
+			out, stderr, err = run("--check", proposalPath, "--json")
+			assertPrivate(out, stderr)
+			assertReviewLessonJSONFailure(t, out, stderr, err, "policy changes")
 		})
 	}
 }
@@ -697,6 +748,17 @@ func TestRepoReviewLessonInput(t *testing.T) {
 			t.Fatal("accepted invalid flags", flags)
 		}
 	}
+	missing := filepath.Join(t.TempDir(), privateWeekly+".json")
+	cmd := newRootCmdWithOptions(&RootOptions{})
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"repo", "review-lesson", "--request", missing, "--json"})
+	err := cmd.Execute()
+	assertReviewLessonJSONFailure(t, stdout.String(), stderr.String(), err, "lesson review file")
+	if strings.Contains(stdout.String(), privateWeekly) || strings.Contains(stdout.String(), filepath.Dir(missing)) {
+		t.Fatal("JSON failure exposed the input path")
+	}
 	for _, raw := range []string{"{} {}", "{\"unknown\":1}", "null {}"} {
 		root := t.TempDir()
 		weeklyWrite(t, root, "request.json", []byte(raw))
@@ -704,5 +766,16 @@ func TestRepoReviewLessonInput(t *testing.T) {
 		if err := readLessonReviewJSON(filepath.Join(root, "request.json"), 1024, &request); err == nil {
 			t.Fatalf("accepted bad JSON %s", raw)
 		}
+	}
+}
+
+func assertReviewLessonJSONFailure(t *testing.T, stdout, stderr string, runErr error, reason string) {
+	t.Helper()
+	var failure map[string]string
+	err := json.Unmarshal([]byte(stdout), &failure)
+	if runErr == nil || stderr != "" || err != nil || len(failure) != 3 ||
+		failure["kind"] != "review-lesson" || failure["status"] != "failed" ||
+		!strings.Contains(failure["error"], reason) {
+		t.Fatalf("expected one review-lesson failure for %q: stdout=%q stderr=%q error=%v", reason, stdout, stderr, runErr)
 	}
 }

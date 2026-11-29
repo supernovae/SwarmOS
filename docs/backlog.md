@@ -182,6 +182,8 @@ swarm repo review-lesson --request "$review_dir/request.json" > "$review_dir/pro
 swarm repo review-lesson --check "$review_dir/proposal.json" > "$review_dir/lesson.patch"
 ```
 
+For scripts, preview emits the same proposal JSON with or without `--json`. Add `--json` to `--check` to receive the rechecked proposal as JSON with the regenerated diff in its `patch` field.
+
 After a successful recheck, inspect the regenerated patch before applying it. A keep or already-present result has an empty patch. If the proposal is stale, review the current policy and prepare a fresh request.
 
 ```bash

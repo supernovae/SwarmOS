@@ -72,12 +72,21 @@ func newLessonsCmd(rootOpts *RootOptions) *cobra.Command {
 
 func newReviewLessonCmd(opts *RootOptions) *cobra.Command {
 	var requestPath, proposalPath string
+	var asJSON bool
 	cmd := &cobra.Command{
 		Use:               "review-lesson (--request REQUEST.json | --check PROPOSAL.json)",
 		Short:             "Review a committed lesson against retrospective and Git evidence",
 		Args:              cobra.NoArgs,
 		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) (runErr error) {
+			defer func() {
+				diagnostic := runErr
+				var pathErr *os.PathError
+				if asJSON && errors.As(runErr, &pathErr) {
+					diagnostic = fmt.Errorf("lesson review file: %w", pathErr.Err)
+				}
+				reportJSONFailure(cmd, asJSON, "review-lesson", diagnostic)
+			}()
 			requestMode := cmd.Flags().Changed("request")
 			checkMode := cmd.Flags().Changed("check")
 			if requestMode == checkMode {
@@ -103,6 +112,9 @@ func newReviewLessonCmd(opts *RootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if asJSON {
+				return writeJSON(cmd, proposal)
+			}
 			diagnostic := cmd.ErrOrStderr()
 			r := proposal.Request
 			fmt.Fprintf(diagnostic, "%s %s:%d (%s), owner %+q, base %s, evidence window [%s, %s)\n",
@@ -125,6 +137,7 @@ func newReviewLessonCmd(opts *RootOptions) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&requestPath, "request", "", "Path to a JSON request file")
 	cmd.Flags().StringVar(&proposalPath, "check", "", "Path to a saved JSON proposal file")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit JSON, including the result and patch when rechecking")
 	return cmd
 }
 

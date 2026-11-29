@@ -311,6 +311,63 @@ prompt variants and evidence expectations; all existing gates and required
 checks still apply. Planners follow the compiled profile. When dimensions are
 absent, suggested dimensions remain advisory and general planning guidance applies.
 
+### Deliver a reproducible research brief
+
+Use a bounded probe when you need evidence before deciding whether to build.
+The [worked research brief](research-brief/REPORT.md) tests whether a candidate
+workflow saves enough time to adopt. It includes synthetic paired timings,
+a checksum, and a script that regenerates the Markdown table and chart.
+From the repository root, run the example with Python 3 and `sha256sum`.
+On systems with `shasum`, use `shasum -a 256 -c SHA256SUMS` for the checksum step.
+
+```bash
+(
+  cd docs/research-brief &&
+  sha256sum -c SHA256SUMS &&
+  python3 -I -B analyze.py
+)
+```
+
+In your research WorkUnit, set `workflow: feature` and `uncertainty: unknown`
+to select investigation guidance under this repository's profile policy.
+Ask for a decision brief with pinned inputs, a reproducible method, and a
+threshold for deciding whether to proceed. Use your own issue numbers in
+place of the illustrative numbers below. A maintainer approves the WorkUnit,
+then the worker can inspect the effective profile and plan gate before running it.
+
+```bash
+swarm issue approve 42
+swarm issue work 42 --dry-run
+swarm issue work 42
+```
+
+The ordinary workflow applies the configured plan gate before implementation.
+For a human gate, an independent maintainer reviews and approves the plan
+before the worker resumes. After validation, review the checkpoint and submit
+it explicitly. Review the report and its acceptance criteria in the Draft PR.
+
+```bash
+swarm issue submit 42
+```
+
+A no-go can close the research question. If reviewers agree that further work
+is warranted, preview the [optional follow-up roadmap](research-brief/ROADMAP.md).
+The preview shows two independent analyses in the first wave and a synthesis
+that uses both in the second wave, without creating issues.
+
+```bash
+swarm repo plan --from docs/research-brief/ROADMAP.md
+```
+
+After a maintainer reviews the research decision, proposed work, and dependency
+waves, they can explicitly publish the parent and draft children. Approve
+individual child WorkUnits only when their scope is ready to execute.
+
+```bash
+swarm repo plan --from docs/research-brief/ROADMAP.md --apply
+swarm issue approve 43
+```
+
 ### Archive and restore
 
 To reduce the ledgers listed on a busy upstream remote, maintainers can move one

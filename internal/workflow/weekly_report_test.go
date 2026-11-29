@@ -4,14 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/supernovae/swarmos/internal/contract"
+	"github.com/supernovae/swarmos/internal/coordination"
 	"github.com/supernovae/swarmos/internal/testutil/gitfixture"
 	"github.com/supernovae/swarmos/internal/tracker"
 )
@@ -62,7 +66,7 @@ func weeklyTestState(n int) weeklyState {
 	return st
 }
 
-func weeklyTestCommit(t *testing.T, root, parent string, st weeklyState, receipt bool) string {
+func weeklyTestCommit(t *testing.T, root, parent string, st weeklyState, receipt bool, dates ...time.Time) string {
 	t.Helper()
 	raw := struct {
 		weeklyState
@@ -96,7 +100,16 @@ func weeklyTestCommit(t *testing.T, root, parent string, st weeklyState, receipt
 	if parent != "" {
 		args = append(args, "-p", parent)
 	}
-	return strings.TrimSpace(gitfixture.Run(t, root, args...))
+	cmd := gitfixture.Command(t, root, args...)
+	if len(dates) > 0 {
+		date := dates[0].Format(time.RFC3339)
+		cmd.Env = append(cmd.Env, "GIT_AUTHOR_DATE="+date, "GIT_COMMITTER_DATE="+date)
+	}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("create ledger commit: %v: %s", err, output)
+	}
+	return strings.TrimSpace(string(output))
 }
 
 func TestWeeklyReportWeek(t *testing.T) {
@@ -188,7 +201,7 @@ func TestWeeklyReportEvidenceGaps(t *testing.T) {
 			t.Errorf("missing %s: %v", code, report.Coverage)
 		}
 	}
-	if *report.Metrics[1].Count != 1 || *report.Metrics[1].Unknown != 1 || *report.Metrics[2].Count != 0 ||
+	if *report.Metrics[1].Count != 1 || *report.Metrics[1].Unknown != 1 || report.Metrics[2].Count != nil ||
 		*report.Metrics[5].Count != 1 || *report.Metrics[5].Unknown != 1 {
 		t.Fatal(report.Metrics)
 	}
@@ -251,5 +264,196 @@ func TestWeeklyReportGroups(t *testing.T) {
 		default:
 			t.Fatal(g)
 		}
+	}
+}
+
+type weeklyBudgetTracker struct {
+	weeklyEvidenceTracker
+	checked []int
+}
+
+func (tr *weeklyBudgetTracker) VerifyIssueIdentity(_ context.Context, _ tracker.InventoryBudget, number int) error {
+	tr.checked = append(tr.checked, number)
+	return nil
+}
+
+type weeklyFixtureTransport func(*http.Request) (*http.Response, error)
+
+func (f weeklyFixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type weeklyGitHubBudgetTracker struct {
+	*tracker.GitHubTracker
+	prBytes int64
+}
+
+func (tr *weeklyGitHubBudgetTracker) VisitPullRequests(ctx context.Context, b tracker.InventoryBudget, visit func(*tracker.PullRequest) error) error {
+	input := b.Input
+	b.Input = func(n int64) error {
+		if err := input(n); err != nil {
+			return err
+		}
+		tr.prBytes += n
+		return nil
+	}
+	return tr.GitHubTracker.VisitPullRequests(ctx, b, visit)
+}
+
+func TestWeeklyReportPrioritizesSelectedWeek(t *testing.T) {
+	root := gitfixture.Init(t, "", "--bare")
+	start := weeklyTestDate(t, "2025-02-03T00:00:00Z")
+	old := start.AddDate(-1, 0, 0)
+	refs := map[int]string{}
+	for _, n := range []int{1, 2} {
+		stale := weeklyTestState(n)
+		stale.BaseSHA = strings.Repeat("x", 1536<<10)
+		for i := range 24 {
+			refs[n] = weeklyTestCommit(t, root, refs[n], stale, false, old.Add(time.Duration(i)*time.Second))
+		}
+	}
+	active := weeklyTestState(3)
+	parent := weeklyTestCommit(t, root, "", active, false, old)
+	active.Runs = []contract.RoleRunTelemetry{*contract.NewRoleRunTelemetry("developer", "codex", start.Add(-time.Hour))}
+	parent = weeklyTestCommit(t, root, parent, active, false, old.Add(time.Minute))
+	active.Runs = append(active.Runs, *contract.NewRoleRunTelemetry("developer", "codex", start))
+	refs[3] = weeklyTestCommit(t, root, parent, active, false, start)
+	merge := weeklyTestState(640)
+	parent = weeklyTestCommit(t, root, "", merge, false, old)
+	merge.PR = 641
+	merge.Runs = []contract.RoleRunTelemetry{*contract.NewRoleRunTelemetry("tester", "codex", start)}
+	refs[640] = weeklyTestCommit(t, root, parent, merge, false, start.AddDate(0, 0, 8))
+	refs[700] = weeklyTestCommit(t, root, "", weeklyTestState(700), false, old)
+	var checked []int
+	const repo = "/repos/octo/repo"
+	transport := weeklyFixtureTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.Host != "api.github.com" {
+			t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+		}
+		var payload any
+		switch req.URL.Path {
+		case repo + "/pulls":
+			payload = []any{map[string]any{
+				"number": 641, "state": "closed", "merged_at": start,
+				"base": map[string]any{"repo": map[string]string{"full_name": "octo/repo"}},
+			}}
+		case repo + "/git/matching-refs/heads/swarm-state/":
+			rows := []any{}
+			for _, n := range sortedWeeklyIDs(refs) {
+				rows = append(rows, map[string]any{
+					"ref":    fmt.Sprintf("refs/heads/swarm-state/issue-%d", n),
+					"object": map[string]string{"sha": refs[n], "type": "commit"},
+				})
+			}
+			payload = rows
+		case repo + "/git/matching-refs/swarm/state/":
+			payload = []any{}
+		default:
+			suffix, ok := strings.CutPrefix(req.URL.Path, repo+"/issues/")
+			n, err := strconv.Atoi(suffix)
+			if !ok || err != nil || refs[n] == "" {
+				t.Fatalf("unexpected request %s", req.URL)
+			}
+			checked = append(checked, n)
+			payload = map[string]int{"number": n}
+		}
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(rec).Encode(payload); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Result(), nil
+	})
+	github, err := tracker.NewGitHubTrackerWithTransport("octo", "repo", "fixture", transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &weeklyGitHubBudgetTracker{GitHubTracker: github}
+
+	report, err := CollectWeeklyReport(t.Context(), root, tr, "octo/repo", start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("PR fixture charged %d bytes, leaving %d bytes before ledger reads", tr.prBytes, coordination.InventoryInputLimit-tr.prBytes)
+	for i, want := range map[int]int{0: 1, 3: 2, 4: 1} {
+		metric := report.Metrics[i]
+		if metric.Count == nil || *metric.Count != want {
+			t.Errorf("%s = %v, want %d; coverage %v", metric.Name, metric.Count, want, report.Coverage)
+		}
+	}
+	var references []string
+	for _, ref := range report.References {
+		references = append(references, fmt.Sprintf("%s/%d", ref.Kind, ref.Number))
+	}
+	if !slices.Equal(references, []string{"issue/3", "issue/640", "pr/641"}) {
+		t.Error(references)
+	}
+	for _, group := range report.Groups {
+		if group.Policy != active.Policy {
+			t.Error("lost adjacent run attribution", group)
+		}
+	}
+	if !slices.Contains(report.Coverage, "input_budget_exhausted") ||
+		!slices.Equal(checked, []int{3, 640, 1, 2}) ||
+		slices.Contains(report.Coverage, "issue_identity_unavailable") || slices.Contains(report.Coverage, "pr_inventory_incomplete") {
+		t.Errorf("coverage %v, issue checks %v", report.Coverage, checked)
+	}
+}
+
+func TestWeeklyReportRevisionLimits(t *testing.T) {
+	root := gitfixture.Init(t, "", "--bare")
+	start := weeklyTestDate(t, "2025-02-03T00:00:00Z")
+	st := weeklyTestState(1)
+	st.Runs = []contract.RoleRunTelemetry{*contract.NewRoleRunTelemetry("developer", "codex", start)}
+	rootCommit := weeklyTestCommit(t, root, "", st, false, start)
+	tip := rootCommit
+	st.Runs = nil
+	for i := range weeklyRevisions {
+		tip = weeklyTestCommit(t, root, tip, st, false, start.Add(time.Duration(i)*time.Second))
+	}
+	tr := weeklyEvidenceTracker{refs: map[int]string{1: tip}}
+	perIssue, err := CollectWeeklyReport(t.Context(), root, tr, "octo/repo", start)
+	if err != nil || !slices.Contains(perIssue.Coverage, "history_incomplete") ||
+		slices.Contains(perIssue.Coverage, "state_revision_limit") || perIssue.Metrics[3].Count != nil {
+		t.Fatal(perIssue, err)
+	}
+	tr.refs[1] = weeklyTestCommit(t, root, rootCommit, st, false, start)
+	for i := 2; i <= weeklyRecords; i++ {
+		tr.refs[i] = strings.Repeat("f", 40)
+	}
+	global, err := CollectWeeklyReport(t.Context(), root, tr, "octo/repo", start)
+	if err != nil || !slices.Contains(global.Coverage, "state_revision_limit") ||
+		global.Metrics[3].Count != nil || global.Metrics[2].Denominator == nil || *global.Metrics[2].Denominator != 1 {
+		t.Fatal(global, err)
+	}
+}
+
+func TestWeeklyReportStopsAfterInputRefusal(t *testing.T) {
+	root := gitfixture.Init(t, "", "--bare")
+	start := weeklyTestDate(t, "2025-02-03T00:00:00Z")
+	tr := &weeklyBudgetTracker{weeklyEvidenceTracker: weeklyEvidenceTracker{refs: map[int]string{}}}
+	for n := 1; n <= 2; n++ {
+		tr.refs[n] = weeklyTestCommit(t, root, "", weeklyTestState(n), false, start)
+	}
+	refused := false
+	charged := 0
+	reserve := func(n int64) error {
+		if n > 0 {
+			charged++
+			if refused {
+				t.Fatal("another object read after refusal")
+			}
+			refused = charged == 4 // Two headers, a state read allowance, and the state bytes.
+		}
+		if refused {
+			return tracker.ErrInventoryLimit
+		}
+		return nil
+	}
+	c := weeklyCollection{report: WeeklyReport{Start: start, End: start.AddDate(0, 0, 7)}, coverage: map[string]bool{}, verified: map[int]bool{}}
+	b := tracker.InventoryBudget{Reserve: reserve}
+	c.readGitHub(t.Context(), root, tr, b, reserve)
+	if !refused || !slices.Equal(tr.checked, []int{1}) || c.coverage["issue_identity_unavailable"] {
+		t.Fatal("collector continued after budget refusal", tr.checked, c.coverage)
 	}
 }

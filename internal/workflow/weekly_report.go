@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -225,7 +226,7 @@ func CollectWeeklyReport(ctx context.Context, root string, tr tracker.Tracker, s
 	remaining := coordination.InventoryInputLimit
 	exhausted := false
 	reserve := func(n int64) error {
-		if exhausted || n < 0 || n > remaining {
+		if exhausted || (!local && remaining == 0) || n < 0 || n > remaining {
 			exhausted = true
 			return tracker.ErrInventoryLimit
 		}
@@ -236,10 +237,11 @@ func CollectWeeklyReport(ctx context.Context, root string, tr tracker.Tracker, s
 		Reserve: func(int64) error { return reserve(0) }, Workspace: func(int64) error { return ctx.Err() }, Input: reserve}
 	if local {
 		c.readLocal(ctx, root, tr, budget, reserve)
+		c.readPRs(ctx, tr, budget, slug, true)
 	} else {
+		c.readPRs(ctx, tr, budget, slug, false)
 		c.readGitHub(ctx, root, tr, budget, reserve)
 	}
-	c.readPRs(ctx, tr, budget, slug, local)
 	if ctx.Err() != nil {
 		c.coverage["collection_cancelled"] = true
 	}
@@ -285,6 +287,10 @@ func (c *weeklyCollection) readLocal(ctx context.Context, root string, tr tracke
 }
 
 func (c *weeklyCollection) readGitHub(ctx context.Context, root string, tr tracker.Tracker, b tracker.InventoryBudget, reserve func(int64) error) {
+	if reserve(0) != nil {
+		c.coverage["state_inventory_incomplete"] = true
+		return
+	}
 	refs := map[int]string{}
 	source, ok := tr.(tracker.StateRefVisitor)
 	if !ok {
@@ -307,28 +313,87 @@ func (c *weeklyCollection) readGitHub(ctx context.Context, root string, tr track
 		return
 	}
 	store := coordination.NewGitStore(root)
+	type head struct {
+		number int
+		coordination.InventoryCommitMetadata
+	}
+	heads := make([]head, 0, len(refs))
 	revisions := 0
 	for _, number := range sortedWeeklyIDs(refs) {
-		if ctx.Err() != nil {
+		if reserve(0) != nil {
+			c.coverage["state_inventory_incomplete"] = true
 			return
 		}
-		if revisions >= weeklyRecords {
+		if revisions == weeklyRecords {
 			c.coverage["state_revision_limit"] = true
+			break
+		}
+		revisions++
+		metadata, err := store.InventoryCommit(ctx, refs[number], reserve)
+		if err != nil {
+			c.coverage["history_object_unavailable"] = true
+			continue
+		}
+		heads = append(heads, head{number, metadata})
+	}
+	priority := func(date time.Time) int {
+		switch {
+		case date.IsZero():
+			return 3
+		case c.inWeek(date):
+			return 0
+		case !date.Before(c.report.End):
+			return 1
+		default:
+			return 2
+		}
+	}
+	slices.SortFunc(heads, func(a, b head) int {
+		ap, bp := priority(a.CommittedAt), priority(b.CommittedAt)
+		if ap != bp {
+			return cmp.Compare(ap, bp)
+		}
+		order := a.CommittedAt.Compare(b.CommittedAt)
+		if ap != 1 {
+			order = -order
+		}
+		if order != 0 {
+			return order
+		}
+		return cmp.Compare(a.number, b.number)
+	})
+	for _, head := range heads {
+		if reserve(0) != nil {
+			c.coverage["state_inventory_incomplete"] = true
 			return
 		}
+		number := head.number
 		if err := verifier.VerifyIssueIdentity(ctx, b, number); err != nil {
 			c.coverage["issue_identity_unavailable"] = true
 			continue
 		}
 		c.verified[number] = true
 		states := make([]weeklyState, 0, weeklyRevisions)
-		sha := refs[number]
-		for sha != "" && len(states) < weeklyRevisions && revisions < weeklyRecords {
-			revisions++
-			parent, err := store.InventoryParent(ctx, sha, reserve)
-			if err != nil {
-				c.coverage["history_object_unavailable"] = true
+		sha, parent := refs[number], head.Parent
+		for sha != "" && len(states) < weeklyRevisions {
+			if reserve(0) != nil {
 				break
+			}
+			if len(states) > 0 {
+				if revisions == weeklyRecords {
+					c.coverage["state_revision_limit"] = true
+					break
+				}
+				revisions++
+				var err error
+				parent, err = store.InventoryParent(ctx, sha, reserve)
+				if err != nil {
+					c.coverage["history_object_unavailable"] = true
+					break
+				}
+				if reserve(0) != nil {
+					break
+				}
 			}
 			data, err := store.LoadInventoryObject(ctx, sha, reserve, decodeWeeklyState)
 			if err != nil {
@@ -604,6 +669,10 @@ func (c *weeklyCollection) finish(slug string, local bool) WeeklyReport {
 		weeklyMetric("Repeated role attempts", "role runs", "validated role runs dated in week", c.repeats, c.runs, c.unknownRepeats),
 		weeklyMetric("Recorded failure classes", "role runs", "validated role runs dated in week", c.failures, c.runs, c.unknownFailures),
 	}
+	if !local {
+		c.markIncompleteMetrics()
+	}
+
 	policies, models := map[string]bool{}, map[[2]string]bool{}
 	for key, count := range c.groups {
 		c.report.Groups = append(c.report.Groups, WeeklyGroup{key, count, c.runs, count < 5})
@@ -624,6 +693,41 @@ func (c *weeklyCollection) finish(slug string, local bool) WeeklyReport {
 	}
 	slices.Sort(c.report.Coverage)
 	return c.report
+}
+
+// Preserve the observed samples while leaving unestablished zeros unset.
+func (c *weeklyCollection) markIncompleteMetrics() {
+	hasGap := func(codes ...string) bool {
+		for _, code := range codes {
+			if c.coverage[code] {
+				return true
+			}
+		}
+		return false
+	}
+	ledger := hasGap("state_inventory_incomplete", "issue_inventory_incomplete", "issue_identity_unavailable",
+		"history_object_unavailable", "state_unavailable", "history_incomplete", "state_revision_limit")
+	prs := hasGap("pr_inventory_incomplete", "duplicate_pr_identity", "pr_base_identity_unavailable",
+		"invalid_pr_merge_evidence", "merge_date_unavailable")
+	runs := ledger || hasGap("invalid_role_run")
+	interruptions := ledger || hasGap("revocation_identity_unavailable", "revocation_timing_or_pr_unavailable")
+	reconciliations := ledger || hasGap("reconciliation_evidence_unavailable")
+	gaps := [][3]bool{
+		{ledger || prs || hasGap("merged_pr_link_unavailable"), prs, ledger || prs},
+		{interruptions, interruptions, interruptions},
+		{reconciliations, ledger, reconciliations},
+		{runs, runs, runs},
+		{runs || hasGap("role_attribution_unknown"), runs, runs},
+		{runs, runs, runs},
+	}
+	for i, gap := range gaps {
+		metric := &c.report.Metrics[i]
+		for j, value := range []**int{&metric.Count, &metric.Denominator, &metric.Unknown} {
+			if gap[j] && **value == 0 {
+				*value = nil
+			}
+		}
+	}
 }
 
 func (c *weeklyCollection) reference(kind string, n int, slug string) {

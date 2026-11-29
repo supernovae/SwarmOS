@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestInventoryPreviewBoundedAndNonCreating(t *testing.T) {
@@ -365,13 +366,35 @@ func TestWeeklyReportInventoryParent(t *testing.T) {
 		for _, parent := range parents {
 			args = append(args, "-p", parent)
 		}
-		return strings.TrimSpace(gitfixture.Run(t, root, args...))
+		cmd := gitfixture.Command(t, root, args...)
+		cmd.Env = append(cmd.Env, "GIT_COMMITTER_DATE=2025-02-03T15:00:00+05:30")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("create ledger commit: %v: %s", err, out)
+		}
+		return strings.TrimSpace(string(out))
 	}
 	first := commit("first")
 	other := commit("other")
 	tip := commit("tip", first)
 	gitfixture.Run(t, root, "replace", tip, other)
 	store := NewGitStore(root)
+	metadata, err := store.InventoryCommit(t.Context(), tip, reserve)
+	if err != nil || metadata.Parent != first || metadata.CommittedAt != time.Date(2025, 2, 3, 9, 30, 0, 0, time.UTC) {
+		t.Fatal(metadata, err)
+	}
+	for _, header := range []string{"", "committer Fixture <fixture@example.invalid> broken +0000\n"} {
+		cmd := gitfixture.Command(t, root, "hash-object", "-w", "--literally", "-t", "commit", "--stdin")
+		cmd.Stdin = strings.NewReader("tree " + tree + "\nparent " + first + "\n" + header + "\nledger\n")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("create undated commit: %v: %s", err, out)
+		}
+		metadata, err := store.InventoryCommit(t.Context(), strings.TrimSpace(string(out)), reserve)
+		if err != nil || metadata.Parent != first || !metadata.CommittedAt.IsZero() {
+			t.Fatal(metadata, err)
+		}
+	}
 	parent, err := store.InventoryParent(t.Context(), tip, reserve)
 	if err != nil || parent != first {
 		t.Fatal(parent, err)

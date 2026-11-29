@@ -263,23 +263,23 @@ func TestGitCASRetryClassifier(t *testing.T) {
 	ref := BranchLayout.StateRef(306)
 	positives := []string{"remote: fatal error in commit_refs", "! [remote rejected] " + ref + " -> " + ref + " (fatal error in commit_refs)"}
 	for _, positive := range positives {
-		if !commitRefsTransient(" \t"+positive+"\n", ref) {
+		if !commitRefsTransient(" \t"+positive+"\n", ref, "") {
 			t.Fatal(positive)
 		}
 		for _, denial := range []string{"fatal: Authentication failed", "fatal: could not read Username", "remote: Permission denied", "remote: access denied", "remote: authorization failed", "remote: not authorized", "fatal: HTTP 403", "fatal: HTTP 401", "remote: policy rejected", "remote: protected branch update failed", "remote: GH006", "remote: GH013", "remote: pre-receive hook declined", "! [rejected] " + ref + " -> " + ref + " (stale info)", "remote: non-fast-forward"} {
-			if commitRefsTransient(positive+"\n"+strings.ToUpper(denial), ref) {
+			if commitRefsTransient(positive+"\n"+strings.ToUpper(denial), ref, "") {
 				t.Fatal(denial)
 			}
 		}
 	}
 	for _, negative := range []string{"fatal error in commit_refs", "remote: fatal error in commit_refs extra", "remote: fatal error in commit_refs_extra", "remote rejected", "! [remote rejected] refs/heads/other -> refs/heads/other (fatal error in commit_refs)", "! [remote rejected] " + ref + " -> other (fatal error in commit_refs)"} {
-		if commitRefsTransient(negative, ref) {
+		if commitRefsTransient(negative, ref, "") {
 			t.Fatal(negative)
 		}
 	}
 	for _, n := range []int{401, 403, 1403} {
 		r := BranchLayout.StateRef(n)
-		if commitRefsTransient("! [remote rejected] "+r+" -> "+r+" (fatal error in commit_refs)", r) {
+		if commitRefsTransient("! [remote rejected] "+r+" -> "+r+" (fatal error in commit_refs)", r, "") {
 			t.Fatal(r)
 		}
 	}
@@ -316,7 +316,16 @@ if [ "$1" = push ]; then
  date +%s%N >> "$CAS_LOG.times"
  count=$(wc -l < "$CAS_LOG")
  case "$CAS_MODE" in
- rejected) if [ "$count" = 1 ]; then ref=${4#*:}; echo " ! [remote rejected] $ref -> $ref (fatal error in commit_refs)" >&2; exit 1; fi;;
+ rejected)
+  if [ "$count" = 1 ]; then
+   ref=${4#*:}
+   if [ "$8" = --porcelain ]; then
+    printf '!\t%s\t[remote rejected] (fatal error in commit_refs)\n' "$4" >&2
+   else
+    echo " ! [remote rejected] $ref -> $ref (fatal error in commit_refs)" >&2
+   fi
+   exit 1
+  fi;;
  failed-delete) if [ "$count" = 1 ]; then ref=${4#*:}; "$CAS_REAL" push upstream ":$ref" >/dev/null 2>&1; echo 'remote: fatal error in commit_refs' >&2; exit 1; fi;;
  pre-delete) if [ "$count" = 1 ]; then touch "$CAS_LOG.bad"; echo 'remote: fatal error in commit_refs' >&2; exit 1; fi;;
  race-successor)
@@ -450,13 +459,13 @@ exec "$CAS_REAL" "$@"
 						}
 					}
 					argv := strings.Fields(lines[0])
-					if !existing && (len(argv) != 7 || argv[4] != "--atomic" || argv[5] != "--force-with-lease="+layout.ArchiveRef()+":" || !strings.HasSuffix(argv[6], ":"+layout.ArchiveRef())) {
+					if !existing && (len(argv) != 8 || argv[7] != "--porcelain" || argv[4] != "--atomic" || argv[5] != "--force-with-lease="+layout.ArchiveRef()+":" || !strings.HasSuffix(argv[6], ":"+layout.ArchiveRef())) {
 						t.Fatalf("missing atomic index fence: %s", lines[0])
 					}
 
 					wantArgs := 4
 					if !existing {
-						wantArgs = 7
+						wantArgs = 8
 					}
 					if len(argv) != wantArgs || argv[1] != "upstream" || argv[2] != "--force-with-lease="+layout.StateRef(306)+":"+old || !strings.HasSuffix(argv[3], ":"+layout.StateRef(306)) {
 						t.Fatalf("original CAS fence changed: %s", lines[0])
@@ -704,7 +713,7 @@ exec "$DIGIT_REAL" "$@"
 			t.Setenv("DIGIT_LOG", log)
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			ref := BranchLayout.StateRef(306)
-			got, err := f.store.publishState(context.Background(), ref, "", desired, []string{"push", "origin", "--force-with-lease=" + ref + ":", desired + ":" + ref})
+			got, err := f.store.publishState(context.Background(), ref, "", desired, []string{"push", "origin", "--force-with-lease=" + ref + ":", desired + ":" + ref}, nil)
 			if err != nil || got != desired {
 				t.Fatalf("argv digits vetoed retry: %s %v", got, err)
 			}

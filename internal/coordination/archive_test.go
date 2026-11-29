@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/supernovae/swarmos/internal/contract"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/supernovae/swarmos/internal/contract"
 )
 
 // Git elides unchanged ref updates before sending the transaction. An explicit
@@ -705,4 +706,355 @@ func TestGitLoadArchiveCache(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestGitInitialArchiveCASConcurrent(t *testing.T) {
+	for _, layout := range []RefLayout{BranchLayout, HiddenLayout} {
+		t.Run(layout.Name(), func(t *testing.T) {
+			f, manifest := archiveFixture(t, layout)
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			if err := f.store.Archive(ctx, manifest, func(context.Context) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			before, tip, err := f.store.archiveIndex(ctx, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			loser := filepath.Join(f.root, "loser")
+			f.git(f.root, "clone", "file://"+f.remote, loser)
+			log := installInitialCASGit(t, f, layout, `
+if [ "$1" = push ]; then
+	case "$PWD" in
+	"$CAS_LOSER")
+		if [ ! -f "$CAS_LOG.loser" ]; then
+			echo "$*" > "$CAS_LOG.loser"
+			while [ ! -f "$CAS_LOG.won" ]; do sleep 0.01; done
+			"$CAS_REAL" "$@" > "$CAS_LOG.reject" 2>&1
+			result=$?
+			"$CAS_REAL" --git-dir="$CAS_REMOTE" for-each-ref --format='%(objectname)' "$CAS_TARGET" > "$CAS_LOG.after-reject"
+			cat "$CAS_LOG.reject"
+			exit "$result"
+		fi
+		echo "$*" >> "$CAS_LOG.loser";;
+	*)
+		echo "$*" > "$CAS_LOG.winner"
+		while [ ! -s "$CAS_LOG.loser" ]; do sleep 0.01; done
+		"$CAS_REAL" "$@" || exit $?
+		"$CAS_REAL" --git-dir="$CAS_REMOTE" rev-parse "$CAS_ARCHIVE" > "$CAS_LOG.winner-tip"
+		touch "$CAS_LOG.won"
+		exit 0;;
+	esac
+fi
+exec "$CAS_REAL" "$@"
+`)
+			t.Setenv("CAS_LOSER", loser)
+			loserStore := NewGitStoreWithLayout(loser, "origin", layout)
+			lost := make(chan error, 1)
+			go func() {
+				_, err := loserStore.CompareAndSwap(ctx, 365, "", []byte("loser payload"))
+				lost <- err
+			}()
+			_, winErr := f.store.CompareAndSwap(ctx, 364, "", []byte("winner payload"))
+			if winErr != nil {
+				cancel()
+			}
+			loseErr := <-lost
+			if winErr != nil {
+				t.Fatal(winErr)
+			}
+			if got := readCASLog(t, log+".reject"); !strings.Contains(got, "(stale info)") || !strings.Contains(got, "(atomic push failed)") {
+				t.Fatalf("expected real archive lease rejection: %s", got)
+			}
+			if got := readCASLog(t, log+".after-reject"); got != "" {
+				t.Fatalf("rejected push created state: %s", got)
+			}
+			if loseErr != nil {
+				t.Fatal(loseErr)
+			}
+			winner := readCASLog(t, log+".winner")
+			attempts := strings.Split(readCASLog(t, log+".loser"), "\n")
+			winnerTip := readCASLog(t, log+".winner-tip")
+			archiveLease := "--force-with-lease=" + layout.ArchiveRef() + ":"
+			if len(attempts) != 2 || !strings.Contains(winner, archiveLease+tip) ||
+				!strings.Contains(attempts[0], archiveLease+tip) || !strings.Contains(attempts[1], archiveLease+winnerTip) {
+				t.Fatalf("unexpected archive leases: winner %s, loser %v", winner, attempts)
+			}
+			checkInitialCASPush(t, winner, layout, 364)
+			first := checkInitialCASPush(t, attempts[0], layout, 365)
+			if second := checkInitialCASPush(t, attempts[1], layout, 365); second != first {
+				t.Fatalf("issue refspec changed: %s -> %s", first, second)
+			}
+			if parent := f.git(f.remote, "rev-parse", layout.ArchiveRef()+"^"); parent != winnerTip {
+				t.Fatalf("archive parent %s, want %s", parent, winnerTip)
+			}
+			for issue, want := range map[int]string{364: "winner payload", 365: "loser payload"} {
+				if got := f.git(f.remote, "show", layout.StateRef(issue)+":state.json"); got != want {
+					t.Fatalf("issue %d payload %q", issue, got)
+				}
+			}
+			after, _, err := f.store.archiveIndex(ctx, false)
+			if err != nil || !reflect.DeepEqual(before.Entries, after.Entries) {
+				t.Fatalf("tombstones changed: %v", err)
+			}
+		})
+	}
+}
+
+func installInitialCASGit(t *testing.T, f *retentionFixture, layout RefLayout, script string) string {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\n"+script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(dir, "calls")
+	t.Setenv("CAS_REAL", real)
+	t.Setenv("CAS_LOG", log)
+	t.Setenv("CAS_REMOTE", f.remote)
+	t.Setenv("CAS_TARGET", layout.StateRef(365))
+	t.Setenv("CAS_ARCHIVE", layout.ArchiveRef())
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return log
+}
+
+func readCASLog(t *testing.T, path string) string {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(body))
+}
+
+func checkInitialCASPush(t *testing.T, call string, layout RefLayout, issue int) string {
+	t.Helper()
+	args := strings.Fields(call)
+	ref := layout.StateRef(issue)
+	if len(args) != 8 || args[0] != "push" || args[2] != "--force-with-lease="+ref+":" ||
+		!strings.HasSuffix(args[3], ":"+ref) || args[4] != "--atomic" ||
+		!strings.HasPrefix(args[5], "--force-with-lease="+layout.ArchiveRef()+":") ||
+		!strings.HasSuffix(args[6], ":"+layout.ArchiveRef()) || args[7] != "--porcelain" {
+		t.Fatalf("unexpected atomic push: %s", call)
+	}
+	return args[3]
+}
+
+func TestGitInitialArchiveCASStops(t *testing.T) {
+	for _, layout := range []RefLayout{BranchLayout, HiddenLayout} {
+		for _, mode := range []string{
+			"created", "archived", "permission", "policy", "mixed-denial", "wrong-ref", "duplicate-status", "incomplete",
+			"read-failed", "malformed-state", "malformed-archive", "duplicate-state", "duplicate-archive",
+			"counterpart-state", "counterpart-archive", "wrong-advertisement", "invalid-index", "unreadable-index",
+			"cancel", "exhaust", "unchanged-tip", "disappeared", "generic-drift",
+		} {
+			t.Run(layout.Name()+"/"+mode, func(t *testing.T) {
+				testInitialArchiveCASStop(t, layout, mode)
+			})
+		}
+	}
+}
+
+func testInitialArchiveCASStop(t *testing.T, layout RefLayout, mode string) {
+	t.Helper()
+	f, manifest := archiveFixture(t, layout)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := f.store.Archive(ctx, manifest, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	writer := filepath.Join(f.root, "writer")
+	f.git(f.root, "clone", "file://"+f.remote, writer)
+	writerStore := NewGitStoreWithLayout(writer, "origin", layout)
+	remoteRefs := func() string {
+		return f.git(f.remote, "for-each-ref", "--format=%(refname) %(objectname)")
+	}
+	expectedRefs := remoteRefs()
+	log := installInitialCASGit(t, f, layout, `
+if [ "$PWD" = "$CAS_WRITER" ]; then exec "$CAS_REAL" "$@"; fi
+if [ "$1" = push ] && [ "${4#*:}" = "$CAS_TARGET" ]; then
+	echo "$*" >> "$CAS_LOG"
+	case "$CAS_MODE" in
+	permission) echo 'fatal: permission denied' >&2; exit 1;;
+	policy) echo 'remote: policy rejected' >&2; exit 1;;
+	mixed-denial|wrong-ref|duplicate-status|incomplete|unchanged-tip)
+		archive=$7
+		[ "$CAS_MODE" != wrong-ref ] || archive="${archive%%:*}:refs/heads/unrelated"
+		printf '!\t%s\t[rejected] (stale info)\n' "$archive"
+		[ "$CAS_MODE" != duplicate-status ] || printf '!\t%s\t[rejected] (stale info)\n' "$archive"
+		[ "$CAS_MODE" = incomplete ] || printf '!\t%s\t[rejected] (atomic push failed)\n' "$4"
+		[ "$CAS_MODE" != mixed-denial ] || echo 'remote: policy rejected' >&2
+		exit 1;;
+	esac
+	count=$(wc -l < "$CAS_LOG")
+	touch "$CAS_LOG.ready.$count"
+	while [ ! -f "$CAS_LOG.release.$count" ]; do sleep 0.01; done
+	if [ "$CAS_MODE" = generic-drift ]; then
+		echo 'remote: fatal error in commit_refs' >&2
+		exit 1
+	fi
+	"$CAS_REAL" "$@" > "$CAS_LOG.reject.$count" 2>&1
+	result=$?
+	cat "$CAS_LOG.reject.$count"
+	exit "$result"
+fi
+if [ "$1" = ls-remote ] && [ "$#" = 7 ] && [ -f "$CAS_LOG.reject.1" ]; then
+	sha=$("$CAS_REAL" --git-dir="$CAS_REMOTE" rev-parse "$CAS_ARCHIVE" 2>/dev/null)
+	case "$CAS_MODE" in
+	read-failed) echo injected-inspection-failure >&2; exit 17;;
+	malformed-state) printf 'invalid\t%s\n' "$4"; exit 0;;
+	malformed-archive) printf 'invalid\t%s\n' "$6"; exit 0;;
+	duplicate-state) printf '%s\t%s\n%s\t%s\n' "$sha" "$4" "$sha" "$4"; exit 0;;
+	duplicate-archive) "$CAS_REAL" "$@"; printf '%s\t%s\n' "$sha" "$6"; exit 0;;
+	counterpart-state) printf '%s\t%s\n' "$sha" "$5"; exit 0;;
+	counterpart-archive) "$CAS_REAL" "$@"; printf '%s\t%s\n' "$sha" "$7"; exit 0;;
+	wrong-advertisement) printf '%s\trefs/heads/unrelated\n' "$sha"; exit 0;;
+	unreadable-index)
+		object=$(printf '%0*d' "${#sha}" 1)
+		printf '%s\t%s\n' "$object" "$6"; exit 0;;
+	cancel) touch "$CAS_LOG.inspect"; while :; do sleep 0.01; done;;
+	esac
+fi
+exec "$CAS_REAL" "$@"
+`)
+	t.Setenv("CAS_WRITER", writer)
+	t.Setenv("CAS_MODE", mode)
+	result := make(chan error, 1)
+	go func() {
+		defer close(result)
+		_, err := f.store.CompareAndSwap(ctx, 365, "", []byte("loser payload"))
+		result <- err
+	}()
+	// A failed assertion must release the wrapper before this subtest restores PATH.
+	defer func() { cancel(); <-result }()
+	writeMarker := func(path string) {
+		t.Helper()
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitMarker := func(path string) {
+		t.Helper()
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		for {
+			if _, err := os.Stat(path); err == nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("waiting for %s: %v", filepath.Base(path), ctx.Err())
+			case <-tick.C:
+			}
+		}
+	}
+
+	pushes := 1
+	if mode == "exhaust" {
+		pushes = 3
+	}
+	winner := ""
+	switch mode {
+	case "permission", "policy", "mixed-denial", "wrong-ref", "duplicate-status", "incomplete", "unchanged-tip":
+	default:
+		for attempt := 1; attempt <= pushes; attempt++ {
+			suffix := fmt.Sprint(attempt)
+			waitMarker(log + ".ready." + suffix)
+			switch mode {
+			case "created", "archived":
+				var err error
+				winner, err = writerStore.CompareAndSwap(ctx, 365, "", []byte(`{"lease":{"issue_number":365,"status":"completed"}}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode == "archived" {
+					refs, tip, err := writerStore.ArchiveSnapshot(ctx, 365)
+					if err != nil {
+						t.Fatal(err)
+					}
+					manifest.Issue, manifest.Refs, manifest.StateTip = 365, refs, tip
+					if err := writerStore.Archive(ctx, manifest, func(context.Context) error { return nil }); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "invalid-index":
+				tip := f.git(f.remote, "rev-parse", layout.ArchiveRef())
+				if err := writerStore.ensureCommit(ctx, tip); err != nil {
+					t.Fatal(err)
+				}
+				bad, err := writerStore.archiveCommit(ctx, "archive.json", []byte("invalid"), tip)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.git(writer, "push", "origin", bad+":"+layout.ArchiveRef())
+			case "disappeared":
+				f.git(writer, "push", "origin", ":"+layout.ArchiveRef())
+			default:
+				if _, err := writerStore.CompareAndSwap(ctx, 370+attempt, "", []byte("advance archive")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			expectedRefs = remoteRefs()
+			writeMarker(log + ".release." + suffix)
+		}
+	}
+	if mode == "cancel" {
+		waitMarker(log + ".inspect")
+		cancel()
+	}
+	err := <-result
+	if err == nil {
+		t.Fatal("publication unexpectedly succeeded")
+	}
+	var archived *ArchivedError
+	switch mode {
+	case "created":
+		if !errors.Is(err, ErrConflict) || f.git(f.remote, "rev-parse", layout.StateRef(365)) != winner {
+			t.Fatalf("competing issue state was not preserved: %v", err)
+		}
+	case "archived":
+		if !errors.As(err, &archived) {
+			t.Fatalf("expected tombstone rejection: %v", err)
+		}
+		if _, err := writerStore.ArchiveTombstone(ctx, 365, false); err != nil {
+			t.Fatal(err)
+		}
+	case "permission", "policy", "mixed-denial", "wrong-ref", "duplicate-status", "incomplete":
+		if errors.Is(err, ErrPublicationUnknown) || errors.Is(err, ErrConflict) {
+			t.Fatalf("expected terminal push error: %v", err)
+		}
+	default:
+		if !errors.Is(err, ErrPublicationUnknown) || errors.Is(err, ErrConflict) {
+			t.Fatalf("expected contextual unknown result: %v", err)
+		}
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("original push failure lost: %v", err)
+	}
+	if mode == "cancel" && !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation cause lost: %v", err)
+	}
+	if mode == "exhaust" && (!strings.Contains(err.Error(), "attempt 3") ||
+		!strings.Contains(err.Error(), layout.ArchiveRef()) || !strings.Contains(err.Error(), "reload authoritative state")) {
+		t.Fatalf("exhaustion needs retry guidance: %v", err)
+	}
+	attempts := strings.Split(readCASLog(t, log), "\n")
+	if len(attempts) != pushes {
+		t.Fatalf("got %d pushes, want %d: %v", len(attempts), pushes, attempts)
+	}
+	for i, attempt := range attempts {
+		checkInitialCASPush(t, attempt, layout, 365)
+		if pushes > 1 {
+			if got := readCASLog(t, fmt.Sprintf("%s.reject.%d", log, i+1)); !strings.Contains(got, "[rejected] (stale info)") {
+				t.Fatalf("attempt %d did not encounter an archive collision: %s", i+1, got)
+			}
+		}
+	}
+	if got := remoteRefs(); got != expectedRefs {
+		t.Fatalf("failed attempt changed authority:\ngot:\n%s\nwant:\n%s", got, expectedRefs)
+	}
 }

@@ -96,12 +96,19 @@ func (s *GitStore) archiveIndex(ctx context.Context, preview bool) (*ArchiveInde
 			return nil, "", err
 		}
 	}
+	idx, err := s.readArchiveIndex(ctx, tip)
+	return idx, tip, err
+}
+
+func (s *GitStore) readArchiveIndex(ctx context.Context, tip string) (*ArchiveIndex, error) {
+	if tip == "" {
+		return freshArchiveIndex(), nil
+	}
 	raw, err := s.run(ctx, "", "show", tip+":archive.json")
 	if err != nil {
-		return nil, "", fmt.Errorf("pinned archive index unavailable locally or invalid; fetch the index before preview: %w", err)
+		return nil, fmt.Errorf("pinned archive index unavailable locally or invalid; fetch the index before preview: %w", err)
 	}
-	idx, err := parseArchiveIndex([]byte(raw))
-	return idx, tip, err
+	return parseArchiveIndex([]byte(raw))
 }
 
 // pinnedArchiveAdmission keeps a private, immutable single-tip index. Writers
@@ -126,11 +133,8 @@ func (s *GitStore) pinnedArchiveAdmission(ctx context.Context, n int, tip string
 		if err := s.ensureCommit(ctx, tip); err != nil {
 			return err
 		}
-		raw, err := s.run(ctx, "", "show", tip+":archive.json")
-		if err != nil {
-			return err
-		}
-		idx, err = parseArchiveIndex([]byte(raw))
+		var err error
+		idx, err = s.readArchiveIndex(ctx, tip)
 		if err != nil {
 			return err
 		}
@@ -194,19 +198,29 @@ func (s *GitStore) indexCommit(ctx context.Context, idx *ArchiveIndex, parent st
 // initialArchiveFence forces a changed index update into the same transaction
 // as state creation. Git omits unchanged updates, including their leases.
 func (s *GitStore) initialArchiveFence(ctx context.Context, n int, old string) ([]string, error) {
+	fence, _, err := s.prepareInitialArchiveFence(ctx, n, old)
+	return fence, err
+}
+
+func (s *GitStore) prepareInitialArchiveFence(ctx context.Context, n int, old string) ([]string, string, error) {
 	if err := s.checkLedger(ctx, s.ref(n)); err != nil {
-		return nil, errors.Join(err, ctx.Err())
+		return nil, "", errors.Join(err, ctx.Err())
 	}
 	idx, tip, err := s.archiveIndex(ctx, false)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if _, ok := idx.Entries[n]; ok {
-		return nil, &ArchivedError{n}
+		return nil, "", &ArchivedError{n}
 	}
 	if old != "" {
-		return nil, nil
+		return nil, "", nil
 	}
+	fence, err := s.archiveFence(ctx, idx, tip)
+	return fence, tip, err
+}
+
+func (s *GitStore) archiveFence(ctx context.Context, idx *ArchiveIndex, tip string) ([]string, error) {
 	commit, err := s.indexCommit(ctx, idx, tip)
 	if err != nil {
 		return nil, errors.Join(err, ctx.Err())

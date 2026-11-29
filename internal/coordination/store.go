@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -339,7 +340,7 @@ func (s *GitStore) LoadCheckpointPreview(ctx context.Context, n int) ([]byte, st
 }
 
 func (s *GitStore) CompareAndSwap(ctx context.Context, n int, old string, next []byte) (string, error) {
-	fence, err := s.initialArchiveFence(ctx, n, old)
+	fence, tip, err := s.prepareInitialArchiveFence(ctx, n, old)
 	if err != nil {
 		return "", err
 	}
@@ -363,16 +364,18 @@ func (s *GitStore) CompareAndSwap(ctx context.Context, n int, old string, next [
 	if err := s.checkLedger(ctx, ref); err != nil {
 		return "", err
 	}
-	leaseArg := ref + ":" + old
+	args = []string{"push", s.Remote(), "--force-with-lease=" + ref + ":" + old, commit + ":" + ref}
+	var initial *initialStatePush
 	if old == "" {
-		leaseArg = ref + ":"
+		initial = &initialStatePush{issue: n, archiveTip: tip}
+		args = append(append(args, fence...), "--porcelain")
 	}
-	return s.publishState(ctx, ref, old, commit, append([]string{"push", s.Remote(), "--force-with-lease=" + leaseArg, commit + ":" + ref}, fence...))
+	return s.publishState(ctx, ref, old, commit, args, initial)
 }
 
 // commitRefsTransient deliberately recognizes only the observed complete Git
 // diagnostic lines. Its input must already be redacted and must exclude argv.
-func commitRefsTransient(diagnostic, ref string) bool {
+func commitRefsTransient(diagnostic, ref, porcelainSpec string) bool {
 	lower := strings.ToLower(diagnostic)
 	for _, denial := range []string{"authentication", "could not read username", "permission", "access denied", "authorization", "not authorized", "403", "401", "policy", "protected branch", "gh006", "gh013", "hook", "stale info", "non-fast-forward", "[rejected]"} {
 		if strings.Contains(lower, denial) {
@@ -381,11 +384,72 @@ func commitRefsTransient(diagnostic, ref string) bool {
 	}
 	for _, line := range strings.Split(diagnostic, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "remote: fatal error in commit_refs" || line == "! [remote rejected] "+ref+" -> "+ref+" (fatal error in commit_refs)" {
+		if line == "remote: fatal error in commit_refs" ||
+			line == "! [remote rejected] "+ref+" -> "+ref+" (fatal error in commit_refs)" ||
+			(porcelainSpec != "" && line == "!\t"+porcelainSpec+"\t[remote rejected] (fatal error in commit_refs)") {
 			return true
 		}
 	}
 	return false
+}
+
+// archiveLeaseRejected accepts only Git's client-side atomic lease rejection.
+func archiveLeaseRejected(diagnostic string, pushErr error, issueSpec, archiveSpec string) bool {
+	var exit *exec.ExitError
+	if !errors.As(pushErr, &exit) || exit.ExitCode() != 1 {
+		return false
+	}
+	_, archiveRef, _ := strings.Cut(archiveSpec, ":")
+	want := map[string]string{
+		issueSpec:   "[rejected] (atomic push failed)",
+		archiveSpec: "[rejected] (stale info)",
+	}
+	for line := range strings.SplitSeq(diagnostic, "\n") {
+		if strings.HasPrefix(line, "!\t") {
+			_, status, _ := strings.Cut(line, "\t")
+			spec, reason, ok := strings.Cut(status, "\t")
+			expected, found := want[spec]
+			if !ok || !found || expected != reason {
+				return false
+			}
+			delete(want, spec)
+			continue
+		}
+		switch {
+		case line == "Done", strings.HasPrefix(line, "To "),
+			strings.HasPrefix(line, "error: failed to push some refs to "),
+			line == "error: atomic push failed for ref "+archiveRef+". status: 7":
+		default:
+			return false
+		}
+	}
+	return len(want) == 0
+}
+
+type initialStatePush struct {
+	issue      int
+	archiveTip string
+}
+
+func (s *GitStore) inspectInitialStatePush(ctx context.Context, ref string, shaLength int, withArchive bool) (map[string]string, error) {
+	other, _ := s.layout.counterpartRef(ref)
+	refs := []string{ref, other}
+	archive := s.layout.ArchiveRef()
+	if withArchive {
+		archiveOther, _ := s.layout.counterpartRef(archive)
+		refs = append(refs, archive, archiveOther)
+	}
+	found, err := s.readRemoteRefs(ctx, shaLength, refs...)
+	if err != nil {
+		return nil, err
+	}
+	for i := 0; i < len(refs); i += 2 {
+		if _, conflict := found[refs[i+1]]; conflict {
+			_, exists := found[refs[i]]
+			return nil, s.layout.ledgerConflict(refs[i], refs[i+1], exists)
+		}
+	}
+	return found, nil
 }
 
 // observeStatePush uses the existing bounded runner exactly once. Command is
@@ -403,11 +467,12 @@ func (s *GitStore) observeStatePush(ctx context.Context, args []string) (string,
 	return diagnostic, err
 }
 
-func (s *GitStore) publishState(ctx context.Context, ref, old, desired string, args []string) (string, error) {
+func (s *GitStore) publishState(ctx context.Context, ref, old, desired string, args []string, initial *initialStatePush) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	for attempt := 1; attempt <= 3; attempt++ {
+	const maxAttempts = 3
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		diagnostic, pushErr := s.observeStatePush(ctx, args)
 		unknown := func(stage string, cause error) (string, error) {
 			return "", fmt.Errorf("state push attempt %d %s: %w", attempt, stage,
@@ -427,6 +492,10 @@ func (s *GitStore) publishState(ctx context.Context, ref, old, desired string, a
 		inspect := func() (string, error) {
 			if err := ctx.Err(); err != nil {
 				return "", err
+			}
+			if initial != nil {
+				found, err := s.inspectInitialStatePush(ctx, ref, len(desired), false)
+				return found[ref], err
 			}
 			actual, err := s.remoteSHA(ctx, ref)
 			if errors.Is(err, ErrNotFound) {
@@ -455,10 +524,19 @@ func (s *GitStore) publishState(ctx context.Context, ref, old, desired string, a
 		if actual != old {
 			return "", fmt.Errorf("state push attempt %d remote head changed: %w: %w", attempt, ErrConflict, pushErr)
 		}
-		if !commitRefsTransient(diagnostic, ref) {
+		var archiveStale bool
+		var porcelainSpec string
+		if initial != nil {
+			porcelainSpec = args[3]
+			archiveStale = archiveLeaseRejected(diagnostic, pushErr, porcelainSpec, args[6])
+		}
+		if !archiveStale && !commitRefsTransient(diagnostic, ref, porcelainSpec) {
 			return "", fmt.Errorf("state push attempt %d failed: %w", attempt, pushErr)
 		}
-		if attempt == 3 {
+		if attempt == maxAttempts {
+			if initial != nil {
+				return unknown(fmt.Sprintf("retry budget exhausted for %s; reload authoritative state before retrying", s.layout.ArchiveRef()), nil)
+			}
 			return unknown("retry budget exhausted", nil)
 		}
 		timer := time.NewTimer(time.Duration(attempt) * 100 * time.Millisecond)
@@ -467,6 +545,55 @@ func (s *GitStore) publishState(ctx context.Context, ref, old, desired string, a
 			timer.Stop()
 			return unknown("backoff cancelled", ctx.Err())
 		case <-timer.C:
+		}
+		if initial != nil {
+			archive := s.layout.ArchiveRef()
+			found, err := s.inspectInitialStatePush(ctx, ref, len(desired), true)
+			if err != nil {
+				return unknown("pre-retry inspection failed", err)
+			}
+			if found[ref] == desired {
+				return desired, nil
+			}
+			tip := found[archive]
+			if tip != "" {
+				if err := s.ensureCommit(ctx, tip); err != nil {
+					return unknown("pre-retry archive fetch failed", err)
+				}
+				kind, err := s.run(ctx, "", "cat-file", "-t", tip)
+				if err != nil || kind != "commit" {
+					return unknown("pre-retry archive tip is not a commit", err)
+				}
+			}
+			idx, err := s.readArchiveIndex(ctx, tip)
+			if err != nil {
+				return unknown("pre-retry archive inspection failed", err)
+			}
+			if err := ctx.Err(); err != nil {
+				return unknown("pre-retry inspection cancelled", err)
+			}
+			if _, archived := idx.Entries[initial.issue]; archived {
+				return "", errors.Join(&ArchivedError{initial.issue}, pushErr)
+			}
+			if found[ref] != "" {
+				return "", fmt.Errorf("state push attempt %d pre-retry head changed: %w: %w", attempt, ErrConflict, pushErr)
+			}
+			tipChanged := tip != initial.archiveTip
+			if (tip == "" && initial.archiveTip != "") || (archiveStale && !tipChanged) || (!archiveStale && tipChanged) {
+				return unknown(fmt.Sprintf("unexpected tip for %s; reload authoritative state before retrying", archive), nil)
+			}
+			if archiveStale {
+				fence, err := s.archiveFence(ctx, idx, tip)
+				if err != nil {
+					return unknown("pre-retry archive fence preparation failed", err)
+				}
+				args = append(append(args[:4], fence...), "--porcelain")
+				initial.archiveTip = tip
+			}
+			if err := ctx.Err(); err != nil {
+				return unknown("pre-retry dispatch cancelled", err)
+			}
+			continue
 		}
 		actual, readErr = inspect()
 		if readErr != nil {

@@ -140,6 +140,11 @@ func (s *GitStore) checkLedger(ctx context.Context, ref string) error {
 
 // remoteRefs reads the exact remote SHAs of refs, omitting absent ones.
 func (s *GitStore) remoteRefs(ctx context.Context, refs ...string) (map[string]string, error) {
+	return s.readRemoteRefs(ctx, 0, refs...)
+}
+
+// shaLength enables strict parsing for initial state publication observations.
+func (s *GitStore) readRemoteRefs(ctx context.Context, shaLength int, refs ...string) (map[string]string, error) {
 	out, err := s.run(ctx, "", append([]string{"ls-remote", "--refs", s.Remote()}, refs...)...)
 	if err != nil {
 		return nil, err
@@ -158,6 +163,13 @@ func (s *GitStore) remoteRefs(ctx context.Context, refs ...string) (map[string]s
 			return nil, fmt.Errorf("invalid ls-remote result for %s", strings.Join(refs, " "))
 		}
 		// ls-remote patterns match ref suffixes; keep only exact names.
+		if shaLength != 0 {
+			sha, ref := fields[0], fields[1]
+			_, duplicate := found[ref]
+			if !want[ref] || duplicate || len(sha) != shaLength || validCheckpointSHA(sha) != nil {
+				return nil, fmt.Errorf("invalid, duplicate, or unexpected ref in initial publication inspection")
+			}
+		}
 		if want[fields[1]] {
 			found[fields[1]] = fields[0]
 		}

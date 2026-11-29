@@ -158,10 +158,38 @@ swarm repo lessons --apply
 git diff .swarm/rules/lessons.md
 ```
 
-`swarm repo lessons` only reads lessons from **merged** PRs whose link to a WorkUnit is recorded in coordination state, and it skips anything `lessons.md` already says. `--apply` changes the file in your checkout and nothing else. You decide what gets committed. Once it's merged, every new task starts with those lessons in its system prompt.
+`swarm repo lessons` collects lessons from merged PRs whose WorkUnit link is recorded in coordination state. It skips lessons the file already contains. Review and commit additions from `--apply` through your usual Git workflow.
 
-> [!TIP]
-> Edit freely before committing. Merge similar lessons, delete ones that went stale, and keep each line short. A tight `lessons.md` helps more than a long one.
+### Review an existing lesson
+
+Use `swarm repo review-lesson` when a change in the repository makes a lesson worth revisiting. Save the relevant retrospective with `swarm repo weekly-report --week YYYY-MM-DD --json`, using the Monday that starts the evidence window. In a JSON request file, provide these fields.
+
+| Field | What to enter |
+| --- | --- |
+| `owner`, `base`, `rationale` | The maintainer responsible for the review, the full commit ID containing the lesson, and the reason for the decision. |
+| `line`, `text` | The one-based line number at that commit and the exact line, including its Markdown bullet marker. |
+| `decision`, `replacement` | Choose `keep`, `narrow`, `replace`, or `retire`. For `narrow` and `replace`, provide the new single-line bullet body. |
+| `retrospective`, `outcomes` | Embed the saved report as a JSON object. For each cited outcome, give its listed `kind` (`issue` or `pr`), `number`, `position` (`support` or `challenge`), and a `note` explaining its relevance. |
+| `sources` | For each Git citation, provide the full `commit` ID, repository-relative `path`, one-based `line`, `position`, and `note`. Changing a lesson requires a source citation. |
+| `evidence_gap` | Explain any missing evidence. Supply this field when you have no outcome citation. |
+
+For example, a change that adds labelled parent issues can support narrowing a lesson about personal accounts. Cite the exact committed source that documents the change and record any unresolved sandbox or browser questions in the evidence gap.
+
+Save the request outside the checkout. These commands assume `review_dir` names the directory containing `request.json`. Inspect the proposal's citations, limitations, and patch before rechecking it.
+
+```bash
+swarm repo review-lesson --request "$review_dir/request.json" > "$review_dir/proposal.json"
+swarm repo review-lesson --check "$review_dir/proposal.json" > "$review_dir/lesson.patch"
+```
+
+After a successful recheck, inspect the regenerated patch before applying it. A keep or already-present result has an empty patch. If the proposal is stale, review the current policy and prepare a fresh request.
+
+```bash
+git apply --index "$review_dir/lesson.patch"
+git diff --cached -- .swarm/rules/lessons.md
+```
+
+Commit and merge the change through normal review. New claims load lessons from their approved base, and moving to a changed policy tree uses the normal approval process. To check what a fresh claim received, use its approved commit ID in `git show "$approved_base:.swarm/rules/lessons.md"` and find the effective lesson in `.swarm/active/SYSTEM_PROMPT.md` in the claim worktree.
 
 ## 7. Keep it calm
 

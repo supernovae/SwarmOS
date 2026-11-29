@@ -57,7 +57,7 @@ func ChangedPolicyPaths(ctx context.Context, root, oldBase, newBase string) ([]s
 			return nil, err
 		}
 	}
-	out, err := gitOutputContext(ctx, root, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", oldBase, newBase, "--", ".swarm")
+	out, err := gitOutputContext(ctx, root, "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", oldBase, newBase, "--", ".swarm")
 	if err != nil {
 		return nil, err
 	}

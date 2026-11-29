@@ -573,3 +573,34 @@ func TestPartialImplementationPromptCompilation(t *testing.T) {
 		t.Fatal("untrusted prompt used")
 	}
 }
+
+func TestBundleLessonReviewCommittedGuidance(t *testing.T) {
+	t.Parallel()
+	const name = ".swarm/rules/lessons.md"
+	const before = "- original-parent-guidance-marker"
+	const after = "- reviewed-parent-guidance-marker"
+	const custom = "- retained-custom-guidance-marker"
+	rule := func(bullet string) string { return "# Repository lessons\n\n" + bullet + "\n" + custom + "\n" }
+	repo, base := guidanceRepo(t, map[string]string{name: rule(before)})
+	oldClaim, _, err := ProvisionAt(repo, 31, "Original approval", base, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpointWrite(t, oldClaim, name, rule("- dirty-guidance-marker"))
+	requirePrompt := func(wt, sha, want, absent string) {
+		t.Helper()
+		sys, _ := compileGuidance(t, wt, sha, "developer", guidanceWorkUnit("lesson review"), nil)
+		if !strings.Contains(sys, want) || !strings.Contains(sys, custom) || strings.Contains(sys, absent) ||
+			strings.Contains(sys, "dirty-guidance-marker") {
+			t.Fatalf("wrong guidance for approved base %s:\n%s", sha, sys)
+		}
+	}
+	requirePrompt(oldClaim, base, before, after)
+	reviewed := commitGuidance(t, repo, map[string]string{name: rule(after)})
+	requirePrompt(oldClaim, base, before, after)
+	newClaim, _, err := ProvisionAt(repo, 32, "Updated approval", reviewed, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	requirePrompt(newClaim, reviewed, after, before)
+}

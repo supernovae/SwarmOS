@@ -1476,3 +1476,35 @@ func TestNextSelectionFatalErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestNextSelectionDependencyEvidence(t *testing.T) {
+	for _, winner := range []bool{false, true} {
+		t.Run(fmt.Sprintf("winner=%t", winner), func(t *testing.T) {
+			f := newCLIFixture(t)
+			issue := f.create(t, "agent")
+			number := strconv.Itoa(issue)
+			f.must(t, "issue", "edit", number, "--depends-on=999")
+			f.must(t, "issue", "approve", number)
+			before := f.state(t, issue)
+			var next int
+			if winner {
+				next = f.create(t, "agent")
+				f.must(t, "issue", "approve", strconv.Itoa(next))
+			}
+			out, err := f.run("issue", "claim", "--next", "--agent", "mock", "--json")
+			if winner {
+				if err != nil || f.state(t, next).Lease.Status != "active" {
+					t.Fatalf("eligible candidate not claimed: %v %s", err, out)
+				}
+			} else if !errors.Is(err, errNoReadyWork) {
+				t.Fatalf("want no ready work: %v %s", err, out)
+			}
+			if !strings.Contains(out, "issue #999 has unavailable or invalid issue evidence") || !strings.Contains(out, "swarm issue approve "+number) {
+				t.Errorf("missing dependency skip details: %s", out)
+			}
+			if !reflect.DeepEqual(before, f.state(t, issue)) {
+				t.Fatal("blocked candidate state changed")
+			}
+		})
+	}
+}

@@ -48,7 +48,7 @@ var laneOrder = []struct {
 		}},
 	{"ask-author", "Ask the author", "Missing Objective, Constraints, or Acceptance Criteria. `--apply --normalize` drafts them for the author to confirm.",
 		func(it *IssueSenseItem, _ int) bool { return it.RecommendedLabel == "swarm:needs-scope" }},
-	{"waiting", "Waiting on something", "Blocked by open dependencies or protected paths.",
+	{"waiting", "Waiting on something", "Waiting for verified prerequisite completion or permission to touch protected paths.",
 		func(it *IssueSenseItem, _ int) bool { return it.RecommendedLabel == "swarm:blocked" }},
 	{"ready", "Ready for agents", "Approved and claimable with `swarm issue work --next`.",
 		func(it *IssueSenseItem, _ int) bool { return it.Approved }},

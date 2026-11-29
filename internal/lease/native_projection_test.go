@@ -61,6 +61,7 @@ func TestNativeProjectionBodyOnlyClaims(t *testing.T) {
 					t.Fatalf("body dependency: verify=%v claim=%v", verifyErr, claimErr)
 				}
 				tr.dependency.State = "closed"
+				tr.dependency.StateReason = "completed"
 				if err := m.VerifyDependencies(t.Context(), wu); err != nil {
 					t.Fatal(err)
 				}

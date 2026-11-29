@@ -85,6 +85,9 @@ type ProjectPlanReport struct {
 	PRLanes         []BacklogLane       `yaml:"pr_lanes,omitempty" json:"pr_lanes,omitempty"`
 	PRScanError     string              `yaml:"pr_scan_error,omitempty" json:"pr_scan_error,omitempty"`
 	SummaryMarkdown string              `yaml:"summary_markdown" json:"summary_markdown"`
+
+	// UnscheduledIssues contains cycle members and issues waiting on them.
+	UnscheduledIssues []int `yaml:"unscheduled_issues,omitempty" json:"unscheduled_issues,omitempty"`
 }
 
 // ProjectPlanExportFormat returns the snapshot encoding selected by the file extension.
@@ -211,7 +214,7 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 			})
 		}
 		populateOverlaps(waveItems)
-		report.ExecutionWaves = computeExecutionWaves(waveItems)
+		report.ExecutionWaves, report.UnscheduledIssues = computeExecutionWaves(waveItems)
 		report.SummaryMarkdown = renderFromPlanMarkdown(report, epicTitle, opts.Apply, opts.Ready)
 		return report, e.publishProjectPlan(ctx, opts, report)
 	}
@@ -367,7 +370,7 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 		report.PullRequests, report.PRLanes = prs, prLanes
 	}
 	report.BacklogItems = items
-	report.ExecutionWaves = computeExecutionWaves(items)
+	report.ExecutionWaves, report.UnscheduledIssues = computeExecutionWaves(items)
 	report.SummaryMarkdown = renderBacklogScanMarkdown(report, opts.Apply, opts.Normalize)
 	return report, e.publishProjectPlan(ctx, opts, report)
 }
@@ -1542,65 +1545,60 @@ func sharesTouchpoint(a, b []string) bool {
 	return false
 }
 
-func computeExecutionWaves(items []IssueSenseItem) [][]int {
-	if len(items) == 0 {
-		return nil
+// Only prerequisites inside this report participate in its relative ordering.
+func computeExecutionWaves(items []IssueSenseItem) (waves [][]int, unscheduled []int) {
+	byNumber := make(map[int]IssueSenseItem, len(items))
+	for _, item := range items {
+		byNumber[item.IssueNumber] = item
 	}
-	sorted := append([]IssueSenseItem(nil), items...)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].IssueNumber < sorted[j].IssueNumber
-	})
-
-	byNum := make(map[int]IssueSenseItem, len(sorted))
-	for _, it := range sorted {
-		byNum[it.IssueNumber] = it
+	pending := make(map[int]int, len(items))
+	dependents := make(map[int][]int)
+	var ready []int
+	for _, item := range items {
+		n := item.IssueNumber
+		for _, dep := range item.DependsOn {
+			if _, inReport := byNumber[dep]; inReport {
+				pending[n]++
+				dependents[dep] = append(dependents[dep], n)
+			}
+		}
+		if pending[n] == 0 {
+			ready = append(ready, n)
+		}
 	}
 
-	waveOf := make(map[int]int, len(sorted))
-	for pass := 0; pass < len(sorted); pass++ {
-		changed := false
-		for _, it := range sorted {
-			minWave := 0
-			for _, dep := range it.DependsOn {
-				if w, ok := waveOf[dep]; ok && w+1 > minWave {
-					minWave = w + 1
+	// Choose disjoint work from the ready set. An overlap lasts one wave;
+	// it never creates a dependency that could contradict the WorkUnit.
+	for len(ready) > 0 {
+		sort.Ints(ready)
+		var wave, next []int
+		conflicts := make(map[int]bool)
+		for _, n := range ready {
+			if conflicts[n] {
+				next = append(next, n)
+				continue
+			}
+			wave = append(wave, n)
+			for _, other := range byNumber[n].OverlapsWith {
+				conflicts[other] = true
+			}
+			for _, child := range dependents[n] {
+				pending[child]--
+				if pending[child] == 0 {
+					next = append(next, child)
 				}
 			}
-			for _, ov := range it.OverlapsWith {
-				if ov < it.IssueNumber {
-					if w, ok := waveOf[ov]; ok && w+1 > minWave {
-						minWave = w + 1
-					}
-				}
-			}
-			if cur, ok := waveOf[it.IssueNumber]; !ok || minWave > cur {
-				waveOf[it.IssueNumber] = minWave
-				changed = true
-			}
 		}
-		if !changed {
-			break
+		waves = append(waves, wave)
+		ready = next
+	}
+	for n, count := range pending {
+		if count > 0 {
+			unscheduled = append(unscheduled, n)
 		}
 	}
-
-	maxWave := 0
-	for _, w := range waveOf {
-		if w > maxWave {
-			maxWave = w
-		}
-	}
-	waves := make([][]int, maxWave+1)
-	for _, it := range sorted {
-		w := waveOf[it.IssueNumber]
-		waves[w] = append(waves[w], it.IssueNumber)
-	}
-	var compact [][]int
-	for _, w := range waves {
-		if len(w) > 0 {
-			compact = append(compact, w)
-		}
-	}
-	return compact
+	sort.Ints(unscheduled)
+	return waves, unscheduled
 }
 
 func renderFromPlanMarkdown(report *ProjectPlanReport, epicTitle string, applied, ready bool) string {
@@ -1672,7 +1670,7 @@ func renderFromPlanMarkdown(report *ProjectPlanReport, epicTitle string, applied
 		}
 	}
 
-	renderWavesSectionWithPrefix(&sb, report.ExecutionWaves, !applied)
+	renderWavesSection(&sb, report, !applied)
 	return sb.String()
 }
 
@@ -1753,20 +1751,17 @@ func renderBacklogScanMarkdown(report *ProjectPlanReport, applied, normalized bo
 			it.IssueNumber, it.Title, it.RecommendedLabel, it.SuggestedDimensions.String(), it.GoalAlignment, tps, ovs, deps, nextAction))
 	}
 
-	renderWavesSection(&sb, report.ExecutionWaves)
+	renderWavesSection(&sb, report, false)
 	return sb.String()
 }
 
-func renderWavesSection(sb *strings.Builder, waves [][]int) {
-	renderWavesSectionWithPrefix(sb, waves, false)
-}
-
-func renderWavesSectionWithPrefix(sb *strings.Builder, waves [][]int, useStepPrefix bool) {
-	if len(waves) == 0 {
+func renderWavesSection(sb *strings.Builder, report *ProjectPlanReport, useStepPrefix bool) {
+	if len(report.ExecutionWaves) == 0 && len(report.UnscheduledIssues) == 0 {
 		return
 	}
+
 	sb.WriteString("\n#### 🌊 Recommended Execution Waves\n\n")
-	for idx, wave := range waves {
+	for idx, wave := range report.ExecutionWaves {
 		var parts []string
 		for _, num := range wave {
 			if useStepPrefix {
@@ -1780,6 +1775,13 @@ func renderWavesSectionWithPrefix(sb *strings.Builder, waves [][]int, useStepPre
 			mode = "Single"
 		}
 		sb.WriteString(fmt.Sprintf("- **Wave %d (%s)**: %s\n", idx+1, mode, strings.Join(parts, ", ")))
+	}
+	if len(report.UnscheduledIssues) > 0 {
+		sb.WriteString("\nBlocked by a dependency cycle (including downstream issues):")
+		for _, n := range report.UnscheduledIssues {
+			fmt.Fprintf(sb, " #%d", n)
+		}
+		sb.WriteString("\n")
 	}
 }
 

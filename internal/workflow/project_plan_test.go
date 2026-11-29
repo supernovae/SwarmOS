@@ -5,21 +5,25 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/cli/go-gh/v2/pkg/api"
-	"github.com/supernovae/swarmos/internal/contract"
-	"github.com/supernovae/swarmos/internal/testutil/gitfixture"
-	"gopkg.in/yaml.v3"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/cli/go-gh/v2/pkg/api"
+	"github.com/supernovae/swarmos/internal/contract"
+	"github.com/supernovae/swarmos/internal/coordination"
 	"github.com/supernovae/swarmos/internal/harness"
+	"github.com/supernovae/swarmos/internal/lease"
+	"github.com/supernovae/swarmos/internal/testutil/gitfixture"
 	"github.com/supernovae/swarmos/internal/tracker"
+	"gopkg.in/yaml.v3"
 )
 
 func setupProjectPlanTestRepo(t *testing.T) (string, *Engine, *tracker.LocalTracker) {
@@ -176,7 +180,7 @@ depends on: 1
 		t.Fatal(err)
 	}
 
-	// Scan without normalize: Epic (#1) must be skipped, leaving 4 non-Epic open issues
+	// Scan without normalize: the Epic appears in the parent section and four issues enter worker triage
 	scanPreview, err := eng.RunProjectPlan(ctx, ProjectPlanOptions{
 		RepoRoot: root,
 		ScanOpen: true,
@@ -187,10 +191,15 @@ depends on: 1
 	if len(scanPreview.BacklogItems) != 4 {
 		t.Fatalf("expected 4 non-Epic backlog items, got %d", len(scanPreview.BacklogItems))
 	}
+	if len(scanPreview.ParentRollups) != 1 || scanPreview.ParentRollups[0].IssueNumber != fromReport.EpicIssue.Number ||
+		scanPreview.ParentRollups[0].Disposition != parentInProgress || scanPreview.ParentRollups[0].Counts[childReady] != 1 ||
+		scanPreview.ParentRollups[0].Counts[childBlocked] != 1 {
+		t.Fatalf("unexpected roadmap parent rollup: %+v", scanPreview.ParentRollups)
+	}
 	var foundRaw, foundRisky bool
 	for _, it := range scanPreview.BacklogItems {
 		if it.IssueNumber == fromReport.EpicIssue.Number {
-			t.Fatalf("scan must skip Epic issue #%d", fromReport.EpicIssue.Number)
+			t.Fatalf("worker triage must exclude Epic issue #%d", fromReport.EpicIssue.Number)
 		}
 		if it.IssueNumber == rawIss.Number {
 			foundRaw = true
@@ -798,5 +807,623 @@ func TestProjectPlanParentCannotBeDependencyOrChild(t *testing.T) {
 				t.Fatalf("%v", err)
 			}
 		})
+	}
+}
+
+type rollupTestStore struct {
+	coordination.Store
+	testing   *testing.T
+	loads     []int
+	failChild int
+	readError error
+}
+
+func (s *rollupTestStore) Load(ctx context.Context, n int) ([]byte, string, error) {
+	s.loads = append(s.loads, n)
+	if n == s.failChild {
+		return nil, "", s.readError
+	}
+	return s.Store.Load(ctx, n)
+}
+
+func (s *rollupTestStore) CompareAndSwap(context.Context, int, string, []byte) (string, error) {
+	s.testing.Fatal("backlog rollup or triage unexpectedly wrote coordinator state")
+	return "", nil
+}
+
+type rollupTestTracker struct {
+	tracker.Tracker
+	testing      *testing.T
+	parent       int
+	preview      bool
+	listingError error
+	listFailed   bool
+	commentIssue int
+	commentBody  string
+}
+
+func (s *rollupTestTracker) ListSubIssues(ctx context.Context, n int) ([]*tracker.Issue, error) {
+	if n == s.parent && s.listingError != nil {
+		s.listFailed = true
+		return nil, s.listingError
+	}
+	return s.Tracker.ListSubIssues(ctx, n)
+}
+
+func (s *rollupTestTracker) CreateComment(ctx context.Context, n int, body string) (*tracker.Comment, error) {
+	s.checkWrite(n)
+	s.commentIssue, s.commentBody = n, body
+	return s.Tracker.CreateComment(ctx, n, body)
+}
+
+func (s *rollupTestTracker) checkWrite(n int) {
+	s.testing.Helper()
+	if s.preview || n == s.parent {
+		s.testing.Fatalf("unexpected tracker write to #%d (preview=%t)", n, s.preview)
+	}
+}
+
+func (s *rollupTestTracker) AddLabels(ctx context.Context, n int, labels []string) error {
+	s.checkWrite(n)
+	return s.Tracker.AddLabels(ctx, n, labels)
+}
+
+func (s *rollupTestTracker) RemoveLabel(ctx context.Context, n int, label string) error {
+	s.checkWrite(n)
+	return s.Tracker.RemoveLabel(ctx, n, label)
+}
+
+func (s *rollupTestTracker) UpdateIssueBody(ctx context.Context, n int, body string) (*tracker.Issue, error) {
+	s.checkWrite(n)
+	return s.Tracker.UpdateIssueBody(ctx, n, body)
+}
+
+func (s *rollupTestTracker) CloseIssueCompleted(ctx context.Context, n int) error {
+	s.checkWrite(n)
+	closer := s.Tracker.(interface {
+		CloseIssueCompleted(context.Context, int) error
+	})
+	return closer.CloseIssueCompleted(ctx, n)
+}
+
+func rollupFixtureIssue(t *testing.T, tr *tracker.LocalTracker, parent int, labels ...string) *tracker.Issue {
+	t.Helper()
+	issue, err := tr.CreateIssue(t.Context(), "Fixture child or parent", "A fixture report", labels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parent != 0 {
+		if err := tr.LinkSubIssue(t.Context(), parent, issue.Number); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return issue
+}
+
+func rollupJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func seedRollupCoordinator(t *testing.T, root string, n int, state lease.IssueState) {
+	t.Helper()
+	state.Lease.IssueNumber = n
+	if _, err := coordination.NewFileStore(root).CompareAndSwap(t.Context(), n, "", rollupJSON(t, state)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const rollupHead = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+func rollupSubmission(pr int, address string) lease.IssueState {
+	return lease.IssueState{PRNumber: pr, PRURL: address, Branch: "feature", BaseBranch: "main", SubmittedHeadSHA: rollupHead}
+}
+
+func editRollupLocalState(t *testing.T, root string, edit func(map[string]json.RawMessage)) {
+	t.Helper()
+	path := filepath.Join(root, ".swarm", "local-tracker", "state.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatal(err)
+	}
+	edit(state)
+	if err := os.WriteFile(path, rollupJSON(t, state), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readRollupJSONMap[T any](t *testing.T, raw []byte) map[int]*T {
+	t.Helper()
+	var rows map[int]*T
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+func scanRollup(t *testing.T, eng *Engine, opts ProjectPlanOptions) *ProjectPlanReport {
+	t.Helper()
+	opts.ScanOpen = true
+	report, err := eng.RunProjectPlan(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return report
+}
+
+func assertRollup(t *testing.T, report *ProjectPlanReport, parent int, disposition parentDisposition, complete bool, statuses ...parentChildStatus) parentRollup {
+	t.Helper()
+	pos := slices.IndexFunc(report.ParentRollups, func(p parentRollup) bool { return p.IssueNumber == parent })
+	if pos < 0 {
+		t.Fatalf("missing parent #%d: %+v", parent, report.ParentRollups)
+	}
+	p := report.ParentRollups[pos]
+	expectedCounts := make(parentChildCounts)
+	for _, status := range parentChildStatuses {
+		expectedCounts[status] = 0
+	}
+	for _, status := range statuses {
+		expectedCounts[status]++
+	}
+	if p.Disposition != disposition || p.Complete != complete || len(p.Children) != len(statuses) || !reflect.DeepEqual(expectedCounts, p.Counts) {
+		t.Fatalf("parent #%d: got %+v, want %s, complete=%t, counts %v", parent, p, disposition, complete, expectedCounts)
+	}
+	for i, status := range statuses {
+		if p.Children[i].Status != status {
+			t.Fatalf("child %d: got %+v, want %s", i, p.Children[i], status)
+		}
+	}
+	data, err := MarshalProjectPlanReport(report, "json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded ProjectPlanReport
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decoded.ParentRollups, report.ParentRollups) {
+		t.Fatalf("JSON parent rollups changed: %s", data)
+	}
+	var counts []string
+	for _, status := range parentChildStatuses {
+		counts = append(counts, fmt.Sprintf("%d %s", expectedCounts[status], status))
+	}
+	label := "Children"
+	if !complete {
+		label = "Observed children (incomplete)"
+	}
+	lines := fmt.Sprintf("— %s**\n  - %s (%d) · %s", disposition, label, len(statuses), strings.Join(counts, ", "))
+	if !strings.Contains(report.SummaryMarkdown, lines) {
+		t.Fatalf("missing %q in Markdown:\n%s", lines, report.SummaryMarkdown)
+	}
+	return p
+}
+
+func TestProjectPlanParentRollup(t *testing.T) {
+	t.Run("local outcomes", func(t *testing.T) {
+		root, eng, tr := setupProjectPlanTestRepo(t)
+		delivered := rollupFixtureIssue(t, tr, 0, tracker.ParentLabel)
+		deciding := rollupFixtureIssue(t, tr, 0, tracker.ParentLabel)
+		ongoing := rollupFixtureIssue(t, tr, 0, tracker.ParentLabel)
+		empty := rollupFixtureIssue(t, tr, 0, tracker.ParentLabel)
+		merged := rollupFixtureIssue(t, tr, delivered.Number)
+		canceled := rollupFixtureIssue(t, tr, deciding.Number)
+		noPR := rollupFixtureIssue(t, tr, deciding.Number)
+		closedPR := rollupFixtureIssue(t, tr, deciding.Number)
+		nested := rollupFixtureIssue(t, tr, deciding.Number, tracker.ParentLabel)
+		rollupFixtureIssue(t, tr, ongoing.Number, "swarm:draft")
+		rollupFixtureIssue(t, tr, ongoing.Number, "swarm:blocked")
+		active := rollupFixtureIssue(t, tr, ongoing.Number)
+		now := time.Now()
+		seedRollupCoordinator(t, root, active.Number, lease.IssueState{Lease: contract.Lease{Status: "active", ExpiresAt: now.Add(time.Hour)}})
+		prs := make(map[int]*tracker.PullRequest)
+		for _, entry := range []struct {
+			issue  *tracker.Issue
+			number int
+			merged bool
+		}{{merged, 11, true}, {canceled, 12, true}, {closedPR, 13, false}} {
+			address := fmt.Sprintf("local://pulls/%d", entry.number)
+			seedRollupCoordinator(t, root, entry.issue.Number, rollupSubmission(entry.number, address))
+			pr := &tracker.PullRequest{Number: entry.number, IssueNumber: entry.issue.Number, HTMLURL: address, Head: "feature", HeadSHA: rollupHead, Base: "main", State: "closed", Merged: entry.merged}
+			if entry.merged {
+				pr.MergedAt, pr.MergeCommitSHA = &now, strings.Repeat("b", 40)
+			}
+			prs[entry.number] = pr
+		}
+		editRollupLocalState(t, root, func(state map[string]json.RawMessage) {
+			issues := readRollupJSONMap[tracker.Issue](t, state["issues"])
+			for _, issue := range []*tracker.Issue{merged, canceled, noPR, closedPR} {
+				issues[issue.Number].State, issues[issue.Number].StateReason = "closed", "completed"
+			}
+			issues[canceled.Number].StateReason = "not_planned"
+			state["issues"], state["pull_requests"] = rollupJSON(t, issues), rollupJSON(t, prs)
+		})
+		report := scanRollup(t, eng, ProjectPlanOptions{Now: now})
+		done := assertRollup(t, report, delivered.Number, parentClosureReview, true, childMerged)
+		child := done.Children[0]
+		if done.IssueURL != "" || child.IssueURL != "" || child.PRURL != "" || child.PRNumber != 11 ||
+			!strings.Contains(report.SummaryMarkdown, fmt.Sprintf("#%d · merged · PR #11", merged.Number)) {
+			t.Fatalf("local evidence: %+v", done)
+		}
+		needs := assertRollup(t, report, deciding.Number, parentOwnerDecision, true, childCanceled, childUnknown, childClosedUnmerged, childUnknown)
+		if needs.Children[0].PRNumber != 0 || needs.Children[1].Reason != rollupNoDelivery ||
+			needs.Children[2].Reason != rollupClosedPR || needs.Children[3].IssueNumber != nested.Number {
+			t.Fatalf("owner decisions: %+v", needs)
+		}
+		assertRollup(t, report, ongoing.Number, parentInProgress, true, childDraft, childBlocked, childActive)
+		noChildren := assertRollup(t, report, empty.Number, parentOwnerDecision, true)
+		if !slices.Equal(noChildren.Reasons, []parentRollupReason{rollupNoChildren}) {
+			t.Fatalf("empty parent: %+v", noChildren)
+		}
+	})
+	for _, tc := range []struct {
+		name        string
+		urls        []string
+		host        string
+		statuses    []parentChildStatus
+		reason      parentRollupReason
+		disposition parentDisposition
+		scenario    string
+	}{
+		{name: "foreign collision", urls: []string{"https://github.com/other/project/issues/42"}, statuses: []parentChildStatus{childUnknown}, reason: rollupForeignChild, disposition: parentOwnerDecision},
+		{name: "same repository", urls: []string{"https://github.com/octo/swarm/issues/42"}, statuses: []parentChildStatus{childMerged}, disposition: parentClosureReview},
+		{name: "both repositories", urls: []string{"https://github.com/other/project/issues/42", "https://github.com/octo/swarm/issues/42"}, statuses: []parentChildStatus{childUnknown, childMerged}, reason: rollupForeignChild, disposition: parentOwnerDecision},
+		{name: "missing URL", urls: []string{""}, statuses: []parentChildStatus{childUnknown}, reason: rollupUnverifiedRepo, disposition: parentOwnerDecision},
+		{name: "malformed URL", urls: []string{"https://github.com/octo/swarm/issues/%34%32"}, statuses: []parentChildStatus{childUnknown}, reason: rollupUnverifiedRepo, disposition: parentOwnerDecision},
+		{name: "wrong host", urls: []string{"https://other.example/octo/swarm/issues/42"}, statuses: []parentChildStatus{childUnknown}, reason: rollupUnverifiedRepo, disposition: parentOwnerDecision},
+		{name: "case-insensitive slug", urls: []string{"https://github.com/OCTO/SwArM/issues/42"}, statuses: []parentChildStatus{childMerged}, disposition: parentClosureReview},
+		{name: "configured host", host: "github.example", urls: []string{"https://github.example/octo/swarm/issues/42"}, statuses: []parentChildStatus{childMerged}, disposition: parentClosureReview},
+		{name: "mismatched PR", urls: []string{"https://github.com/octo/swarm/issues/42"}, statuses: []parentChildStatus{childUnknown}, reason: rollupPRFailed, disposition: parentOwnerDecision, scenario: "identity"},
+		{name: "failed PR read", urls: []string{"https://github.com/octo/swarm/issues/42"}, statuses: []parentChildStatus{childUnknown}, reason: rollupPRFailed, disposition: parentOwnerDecision, scenario: "read"},
+		{name: "advanced final head", urls: []string{"https://github.com/octo/swarm/issues/42"}, statuses: []parentChildStatus{childUnknown}, reason: rollupPRFailed, disposition: parentOwnerDecision, scenario: "head"},
+		{name: "canceled with recorded PR", urls: []string{"https://github.com/octo/swarm/issues/42"}, statuses: []parentChildStatus{childCanceled}, reason: rollupCanceled, disposition: parentOwnerDecision, scenario: "canceled"},
+		{name: "closed with no PR", urls: []string{"https://github.com/octo/swarm/issues/42"}, statuses: []parentChildStatus{childUnknown}, reason: rollupNoDelivery, disposition: parentOwnerDecision, scenario: "no-pr"},
+		{name: "closed without merge", urls: []string{"https://github.com/octo/swarm/issues/42"}, statuses: []parentChildStatus{childClosedUnmerged}, reason: rollupClosedPR, disposition: parentOwnerDecision, scenario: "closed-pr"},
+		{name: "active open PR", urls: []string{"https://github.com/octo/swarm/issues/42"}, statuses: []parentChildStatus{childActive}, disposition: parentInProgress, scenario: "open-pr"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := tc.host
+			if host == "" {
+				host = "github.com"
+			}
+			repoURL := "https://" + host + "/octo/swarm"
+			prURL := repoURL + "/pull/55"
+			rows := make([]map[string]any, 0, len(tc.urls))
+			state, stateReason := "closed", "completed"
+			switch tc.scenario {
+			case "open-pr":
+				state, stateReason = "open", ""
+			case "canceled":
+				stateReason = "not_planned"
+			}
+			for _, address := range tc.urls {
+				rows = append(rows, map[string]any{"number": 42, "html_url": address, "state": state, "state_reason": stateReason})
+			}
+			prReads := 0
+			eng, root, store := githubRollupFixture(t, host, func(r *http.Request, rec *httptest.ResponseRecorder) any {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/issues/23/sub_issues"):
+					return rows
+				case strings.HasSuffix(r.URL.Path, "/pulls/55"):
+					prReads++
+					if tc.scenario == "read" {
+						rec.WriteHeader(http.StatusServiceUnavailable)
+						return map[string]string{"message": "fixture read failure"}
+					}
+					number, head := 55, rollupHead
+					if tc.scenario == "identity" {
+						number = 56
+					}
+					if tc.scenario == "head" {
+						head = strings.Repeat("c", 40)
+					}
+					repo := map[string]string{"full_name": "octo/swarm"}
+					pr := map[string]any{"number": number, "html_url": prURL, "state": "closed",
+						"head": map[string]any{"ref": "feature", "sha": head, "repo": repo},
+						"base": map[string]any{"ref": "main", "repo": repo}}
+					switch tc.scenario {
+					case "open-pr":
+						pr["state"] = "open"
+					case "closed-pr":
+					default:
+						pr["merged"] = true
+						pr["merge_commit_sha"] = strings.Repeat("b", 40)
+						pr["merged_at"] = "2026-05-01T13:00:00Z"
+					}
+					return pr
+				case strings.HasSuffix(r.URL.Path, "/git/ref/heads/main") && tc.scenario == "open-pr":
+					return map[string]any{"object": map[string]string{"sha": strings.Repeat("d", 40)}}
+				default:
+					t.Fatalf("unexpected local issue or PR lookup: %s", r.URL.Path)
+					return nil
+				}
+			})
+			if tc.scenario != "no-pr" {
+				seedRollupCoordinator(t, root, 42, rollupSubmission(55, prURL))
+			}
+			report := scanRollup(t, eng, ProjectPlanOptions{})
+			incomplete := tc.reason == rollupForeignChild || tc.reason == rollupUnverifiedRepo || tc.reason == rollupPRFailed
+			p := assertRollup(t, report, 23, tc.disposition, !incomplete, tc.statuses...)
+			if p.IssueURL != repoURL+"/issues/23" || !strings.Contains(report.SummaryMarkdown, p.IssueURL) {
+				t.Fatalf("missing parent issue link: %+v", p)
+			}
+			hasPREvidence := slices.Contains(tc.statuses, childMerged) || tc.scenario == "open-pr" || tc.scenario == "closed-pr"
+			wantPRRead := hasPREvidence || tc.reason == rollupPRFailed
+			wantStateRead := wantPRRead || tc.scenario == "no-pr"
+			if (prReads != 0) != wantPRRead || slices.Contains(store.loads, 42) != wantStateRead {
+				t.Fatalf("PR reads %d, coordination reads %v, wanted PR read=%t, state read=%t", prReads, store.loads, wantPRRead, wantStateRead)
+			}
+			for i, child := range p.Children {
+				if child.Status == childMerged || child.Status == childActive || child.Status == childClosedUnmerged {
+					if child.PRNumber != 55 || child.PRURL != prURL || child.IssueURL != tc.urls[i] ||
+						!strings.Contains(report.SummaryMarkdown, child.IssueURL) || !strings.Contains(report.SummaryMarkdown, prURL) {
+						t.Fatalf("missing PR evidence: %+v", child)
+					}
+				} else if child.Reason != tc.reason || child.PRNumber != 0 || child.PRURL != "" {
+					t.Fatalf("unexpected unresolved child: %+v", child)
+				}
+				if child.Reason == rollupForeignChild || child.Reason == rollupUnverifiedRepo {
+					if child.IssueURL != "" || !strings.Contains(report.SummaryMarkdown, fmt.Sprintf("#42 · unknown · %s", tc.reason)) {
+						t.Fatalf("unexpected unresolved reference: %+v", child)
+					}
+				}
+			}
+			if !hasPREvidence && strings.Contains(report.SummaryMarkdown, "PR #55") {
+				t.Fatal("unverified PR was exposed in Markdown")
+			}
+		})
+	}
+}
+
+func githubRollupFixture(t *testing.T, host string, handle func(*http.Request, *httptest.ResponseRecorder) any) (*Engine, string, *rollupTestStore) {
+	t.Helper()
+	root, localEngine, _ := setupProjectPlanTestRepo(t)
+	repoURL := "https://" + host + "/octo/swarm"
+	client, err := api.NewRESTClient(api.ClientOptions{Host: host, AuthToken: "fixture", Transport: parentPlanTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet {
+			t.Fatalf("preview wrote to GitHub: %s %s", r.Method, r.URL.Path)
+		}
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		var data any
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/repos/octo/swarm/issues"):
+			data = []map[string]any{{"number": 23, "html_url": repoURL + "/issues/23", "state": "open", "labels": []map[string]string{{"name": tracker.ParentLabel}}}}
+		case strings.HasSuffix(r.URL.Path, "/repos/octo/swarm/pulls"):
+			data = []any{}
+		default:
+			data = handle(r, rec)
+		}
+		if err := json.NewEncoder(rec).Encode(data); err != nil {
+			t.Fatal(err)
+		}
+		resp := rec.Result()
+		resp.Request = r
+		return resp, nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := tracker.NewGitHubTrackerWithClient("octo", "swarm", client)
+	manager := lease.NewManager(gh, localEngine.Config.Security)
+	store := &rollupTestStore{Store: coordination.NewFileStore(root), testing: t}
+	manager.SetStore(root, store)
+	return NewEngineWithManager(root, gh, manager, localEngine.Config, false, ""), root, store
+}
+
+func TestProjectPlanParentRollupIncomplete(t *testing.T) {
+	const path = "/home/swarm-rollup-sentinel/private/checkout"
+	const host = "rollup-sentinel.internal.invalid"
+	privateErr := fmt.Errorf("backend failure: %w", fmt.Errorf("read %s through %s", path, host))
+	for _, reason := range []parentRollupReason{rollupListFailed, rollupStateFailed} {
+		t.Run(string(reason), func(t *testing.T) {
+			root, eng, tr := setupProjectPlanTestRepo(t)
+			parent := rollupFixtureIssue(t, tr, 0, tracker.ParentLabel)
+			issue := rollupFixtureIssue(t, tr, parent.Number)
+			tracking := rollupFixtureIssue(t, tr, 0)
+			if err := tr.CloseIssueCompleted(t.Context(), issue.Number); err != nil {
+				t.Fatal(err)
+			}
+			spy := &rollupTestTracker{Tracker: tr, testing: t, parent: parent.Number}
+			store := &rollupTestStore{Store: coordination.NewFileStore(root), testing: t}
+			eng.Tracker = spy
+			eng.LeaseManager.SetStore(root, store)
+			var statuses []parentChildStatus
+			if reason == rollupListFailed {
+				spy.listingError = privateErr
+			} else {
+				store.failChild, store.readError = issue.Number, privateErr
+				statuses = []parentChildStatus{childUnknown}
+			}
+			report := scanRollup(t, eng, ProjectPlanOptions{Apply: true, PublishIssue: tracking.Number})
+			p := assertRollup(t, report, parent.Number, parentOwnerDecision, false, statuses...)
+			if !slices.Equal(p.Reasons, []parentRollupReason{reason}) || spy.commentIssue != tracking.Number {
+				t.Fatalf("missing reason or publication: rollup %+v, comment issue %d", p, spy.commentIssue)
+			}
+			if reason == rollupListFailed && !spy.listFailed {
+				t.Fatal("did not exercise listing failure")
+			}
+			if reason == rollupStateFailed && (!slices.Contains(store.loads, issue.Number) || p.Children[0].Reason != reason) {
+				t.Fatalf("did not exercise and report state failure: %+v, loads %v", p, store.loads)
+			}
+			data, err := MarshalProjectPlanReport(report, "json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, output := range []string{report.SummaryMarkdown, string(data), spy.commentBody} {
+				if strings.Contains(output, path) || strings.Contains(output, host) || !strings.Contains(output, string(reason)) ||
+					!strings.Contains(output, fmt.Sprintf("#%d — Owner decision", parent.Number)) || strings.Contains(output, string(parentClosureReview)) {
+					t.Fatalf("unexpected reason or publication output: %s", output)
+				}
+				if reason == rollupStateFailed && !strings.Contains(output, fmt.Sprintf("#%d · unknown · %s", issue.Number, reason)) {
+					t.Fatalf("missing child reason context: %s", output)
+				}
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name       string
+		childOrder []int
+		reason     parentRollupReason
+	}{
+		{"local partial read", []int{3, 999}, rollupListFailed},
+		{"duplicate and self-link", []int{3, 3, 1}, rollupInvalidChild},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, eng, tr := setupProjectPlanTestRepo(t)
+			parent := rollupFixtureIssue(t, tr, 0, tracker.ParentLabel)
+			healthy := rollupFixtureIssue(t, tr, 0, tracker.ParentLabel)
+			child := rollupFixtureIssue(t, tr, parent.Number)
+			rollupFixtureIssue(t, tr, healthy.Number)
+			now := time.Now()
+			address := "local://pulls/55"
+			seedRollupCoordinator(t, root, child.Number, rollupSubmission(55, address))
+			editRollupLocalState(t, root, func(state map[string]json.RawMessage) {
+				issues := readRollupJSONMap[tracker.Issue](t, state["issues"])
+				issues[child.Number].State = "closed"
+				state["issues"] = rollupJSON(t, issues)
+				state["child_order"] = rollupJSON(t, map[int][]int{parent.Number: tc.childOrder})
+				state["pull_requests"] = rollupJSON(t, map[int]*tracker.PullRequest{55: {
+					Number: 55, IssueNumber: child.Number, HTMLURL: address, Head: "feature", HeadSHA: rollupHead, Base: "main", State: "closed",
+					Merged: true, MergedAt: &now, MergeCommitSHA: strings.Repeat("b", 40),
+				}})
+			})
+			report := scanRollup(t, eng, ProjectPlanOptions{})
+			p := assertRollup(t, report, parent.Number, parentOwnerDecision, false, childMerged)
+			if !slices.Equal(p.Reasons, []parentRollupReason{tc.reason}) {
+				t.Fatalf("unexpected incomplete reasons: %+v", p)
+			}
+			assertRollup(t, report, healthy.Number, parentInProgress, true, childDraft)
+			if report.ParentRollups[0].IssueNumber != parent.Number || report.ParentRollups[1].IssueNumber != healthy.Number {
+				t.Fatalf("parents out of order: %+v", report.ParentRollups)
+			}
+		})
+	}
+	for _, failSecondPage := range []bool{false, true} {
+		t.Run(fmt.Sprintf("GitHub second page fails=%t", failSecondPage), func(t *testing.T) {
+			numbers := make([]int, 101)
+			rows := make([]map[string]any, len(numbers))
+			for i := range rows {
+				numbers[i] = 400 - i
+				rows[i] = map[string]any{"number": numbers[i], "html_url": "https://github.com/octo/swarm/issues/" + strconv.Itoa(numbers[i]), "state": "open"}
+			}
+			var pages []string
+			eng, _, _ := githubRollupFixture(t, "github.com", func(r *http.Request, rec *httptest.ResponseRecorder) any {
+				if !strings.HasSuffix(r.URL.Path, "/issues/23/sub_issues") {
+					t.Fatalf("unexpected tracker request %s", r.URL)
+				}
+				page := r.URL.Query().Get("page")
+				pages = append(pages, page)
+				switch page {
+				case "1":
+					return rows[:100]
+				case "2":
+					if failSecondPage {
+						rec.WriteHeader(http.StatusBadGateway)
+						return map[string]string{"message": "second page failed"}
+					}
+					return rows[100:]
+				default:
+					t.Fatalf("unexpected page %s", page)
+					return nil
+				}
+			})
+			report := scanRollup(t, eng, ProjectPlanOptions{})
+			if !slices.Equal(pages, []string{"1", "2"}) {
+				t.Fatalf("pages: %v", pages)
+			}
+			if failSecondPage {
+				p := assertRollup(t, report, 23, parentOwnerDecision, false)
+				if !slices.Equal(p.Reasons, []parentRollupReason{rollupListFailed}) {
+					t.Fatalf("missing native list failure: %+v", p)
+				}
+				return
+			}
+			expected := make([]parentChildStatus, len(rows))
+			for i := range expected {
+				expected[i] = childDraft
+			}
+			p := assertRollup(t, report, 23, parentInProgress, true, expected...)
+			for i, child := range p.Children {
+				if child.IssueNumber != numbers[i] {
+					t.Fatalf("sibling order changed at %d: got %d want %d", i, child.IssueNumber, numbers[i])
+				}
+			}
+		})
+	}
+	t.Run("canceled listing", func(t *testing.T) {
+		_, eng, tr := setupProjectPlanTestRepo(t)
+		parent := rollupFixtureIssue(t, tr, 0, tracker.ParentLabel)
+		eng.Tracker = &rollupTestTracker{Tracker: tr, testing: t, parent: parent.Number, listingError: context.Canceled}
+		if _, err := eng.RunProjectPlan(t.Context(), ProjectPlanOptions{ScanOpen: true}); err != context.Canceled {
+			t.Fatalf("expected canceled scan, got %v", err)
+		}
+	})
+}
+
+func TestProjectPlanParentRollupReadOnly(t *testing.T) {
+	root, eng, tr := setupProjectPlanTestRepo(t)
+	parent := rollupFixtureIssue(t, tr, 0, tracker.ParentLabel)
+	child := rollupFixtureIssue(t, tr, parent.Number)
+	spy := &rollupTestTracker{Tracker: tr, testing: t, parent: parent.Number, preview: true}
+	eng.Tracker = spy
+	store := &rollupTestStore{Store: coordination.NewFileStore(root), testing: t}
+	eng.LeaseManager.SetStore(root, store)
+
+	assertParentExcluded := func(report *ProjectPlanReport) {
+		t.Helper()
+		assertRollup(t, report, parent.Number, parentInProgress, true, childDraft)
+		if len(report.BacklogItems) != 1 || report.BacklogItems[0].IssueNumber != child.Number {
+			t.Fatalf("expected only the child in backlog: %+v", report.BacklogItems)
+		}
+		for _, lane := range report.Lanes {
+			if slices.Contains(lane.Issues, parent.Number) {
+				t.Fatalf("parent included in lane: %+v", lane)
+			}
+		}
+		for _, wave := range report.ExecutionWaves {
+			if slices.Contains(wave, parent.Number) {
+				t.Fatalf("parent included in wave: %+v", wave)
+			}
+		}
+	}
+	preview := scanRollup(t, eng, ProjectPlanOptions{})
+	assertParentExcluded(preview)
+	if renderBacklogScanMarkdown(preview, false, false) != preview.SummaryMarkdown {
+		t.Fatal("re-render changed preview")
+	}
+	raw, err := MarshalProjectPlanReport(preview, "yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded ProjectPlanReport
+	if err := yaml.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decoded.ParentRollups, preview.ParentRollups) {
+		t.Fatalf("YAML export changed parent rollup: %s", raw)
+	}
+	childAfterPreview, err := tr.GetIssue(t.Context(), child.Number)
+	if err != nil || !reflect.DeepEqual(child, childAfterPreview) {
+		t.Fatalf("preview changed child: %+v, %v", childAfterPreview, err)
+	}
+	spy.preview = false
+	applied := scanRollup(t, eng, ProjectPlanOptions{Apply: true, Normalize: true})
+	assertParentExcluded(applied)
+	after, err := tr.GetIssue(t.Context(), parent.Number)
+	if err != nil || !reflect.DeepEqual(parent, after) {
+		t.Fatalf("scan mutated parent: before %+v, after %+v, %v", parent, after, err)
+	}
+	childAfterApply, err := tr.GetIssue(t.Context(), child.Number)
+	if err != nil || childAfterApply.Body == child.Body || !slices.Contains(childAfterApply.Labels, "swarm:draft") {
+		t.Fatalf("child bypassed normal triage: %+v, %v", childAfterApply, err)
 	}
 }

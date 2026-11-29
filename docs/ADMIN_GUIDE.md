@@ -115,7 +115,9 @@ swarm repo plan --scan
 swarm repo plan --scan --apply --normalize --publish-issue 1
 ```
 
-What `swarm repo plan --scan` does for you (while automatically skipping non-executable parent issues):
+Use `swarm repo plan --scan` to review parent completion and decide what to work on next.
+
+- **Summarizes linked children for open parents** so you can review parents whose children all have verified merges and spot those that need an owner decision. The report links to available issue and pull request evidence and flags incomplete reads. Local scans use recorded pull request outcomes. Parents stay outside worker selection and execution waves.
 - **Classifies open issues (including `swarm:community` intake reports) with a triage label**:
   - `swarm:ready` — Valid, maintainer-approved `WorkUnit` ready for agents to claim.
   - `swarm:draft` — Valid structured `WorkUnit` awaiting your `swarm issue approve <N>`.

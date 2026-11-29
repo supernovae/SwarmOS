@@ -5,15 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/cli/go-gh/v2/pkg/api"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/supernovae/swarmos/internal/safefs"
 )
 
@@ -25,6 +26,7 @@ type InventoryBudget struct {
 	Bytes     int64
 	Reserve   func(int64) error
 	Workspace func(int64) error
+	Input     func(int64) error
 }
 
 // PullRequestVisitor is optional: existing Tracker implementations need not
@@ -63,6 +65,11 @@ func (r *inventoryReader) Read(p []byte) (int, error) {
 	nmax := min(len(p), len(r.buf), int(r.budget.Bytes))
 	n, err := r.src.Read(r.buf[:nmax])
 	if n > 0 {
+		if r.budget.Input != nil {
+			if e := r.budget.Input(int64(n)); e != nil {
+				return 0, e
+			}
+		}
 		r.readBytes += int64(n)
 		reserve := r.budget.Reserve
 		charge := int64(n) * 64
@@ -158,6 +165,33 @@ func endJSON(d *json.Decoder) error {
 // VisitPullRequests opens only the existing state file, without a lock, store
 // initialization or Git ref refresh. Other local-state values are streamed.
 func (l *LocalTracker) VisitPullRequests(ctx context.Context, b InventoryBudget, visit func(*PullRequest) error) error {
+	return l.visitInventoryMap(ctx, b, "pull_requests", func(d *json.Decoder, number int) error {
+		var pr PullRequest
+		if err := d.Decode(&pr); err != nil {
+			return err
+		}
+		if pr.Number != number {
+			return fmt.Errorf("PR identity mismatch")
+		}
+		return visit(&pr)
+	})
+}
+
+// VisitIssueIdentities reads only numeric identities from the retained tracker.
+func (l *LocalTracker) VisitIssueIdentities(ctx context.Context, b InventoryBudget, visit func(int) error) error {
+	return l.visitInventoryMap(ctx, b, "issues", func(d *json.Decoder, number int) error {
+		var issue struct{ Number int }
+		if err := d.Decode(&issue); err != nil {
+			return err
+		}
+		if issue.Number != number {
+			return fmt.Errorf("issue identity mismatch")
+		}
+		return visit(number)
+	})
+}
+
+func (l *LocalTracker) visitInventoryMap(ctx context.Context, b InventoryBudget, field string, visit func(*json.Decoder, int) error) (result error) {
 	path, err := filepath.Abs(l.statePath)
 	if err != nil {
 		return err
@@ -180,6 +214,24 @@ func (l *LocalTracker) VisitPullRequests(ctx context.Context, b InventoryBudget,
 	if err != nil {
 		return err
 	}
+	// A bounded traversal can return verified records from this descriptor.
+	// An incoherent file invalidates even records visited before the error.
+	defer func() {
+		after, err := f.Stat()
+		if err != nil {
+			result = err
+			return
+		}
+		current, err := root.Lstat(rel)
+		if err != nil {
+			result = err
+			return
+		}
+		if !os.SameFile(before, current) || before.Size() != current.Size() || !before.ModTime().Equal(current.ModTime()) ||
+			before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+			result = fmt.Errorf("tracker changed during observation")
+		}
+	}()
 	d, err := inventoryDecoder(ctx, f, b)
 	if err != nil {
 		return err
@@ -197,14 +249,14 @@ func (l *LocalTracker) VisitPullRequests(ctx context.Context, b InventoryBudget,
 		if e != nil {
 			return e
 		}
-		if key != "pull_requests" {
+		if key != field {
 			if err = skipJSON(d); err != nil {
 				return err
 			}
 			continue
 		}
 		if found {
-			return fmt.Errorf("duplicate PR map")
+			return fmt.Errorf("duplicate tracker map")
 		}
 		found = true
 		if err = expectJSON(d, '{'); err != nil {
@@ -229,22 +281,15 @@ func (l *LocalTracker) VisitPullRequests(ctx context.Context, b InventoryBudget,
 			if e != nil || number < 1 {
 				return fmt.Errorf("invalid PR number")
 			}
-			var pr PullRequest
-			if err = d.Decode(&pr); err != nil {
-				return err
-			}
-			if seen[number] {
-				return fmt.Errorf("duplicate PR identity")
+			if text != strconv.Itoa(number) || seen[number] {
+				return fmt.Errorf("duplicate or invalid tracker identity")
 			}
 			seen[number] = true
-			if pr.Number != number {
-				return fmt.Errorf("PR identity mismatch")
-			}
 			if err = b.Reserve(4096); err != nil {
 				return err
 			}
 			count++
-			if err = visit(&pr); err != nil {
+			if err = visit(d, number); err != nil {
 				return err
 			}
 		}
@@ -259,14 +304,7 @@ func (l *LocalTracker) VisitPullRequests(ctx context.Context, b InventoryBudget,
 		return err
 	}
 	if !found {
-		return fmt.Errorf("PR map unavailable")
-	}
-	after, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
-		return fmt.Errorf("tracker changed during observation")
+		return fmt.Errorf("tracker map unavailable")
 	}
 	return nil
 }
@@ -456,11 +494,11 @@ func (g *GitHubTracker) VisitStateRefs(ctx context.Context, b InventoryBudget, v
 				}
 				text, ok := strings.CutPrefix(ref.Ref, "refs/"+prefix+"issue-")
 				number, err := strconv.Atoi(text)
-				if !ok || err != nil || number < 1 || ref.Object.Type != "commit" || !inventoryObjectSHA(ref.Object.SHA) {
+				if !ok || err != nil || number < 1 || text != strconv.Itoa(number) || ref.Object.Type != "commit" || !inventoryObjectSHA(ref.Object.SHA) {
 					return fmt.Errorf("invalid ledger ref identity")
 				}
 				if seen[number] {
-					return fmt.Errorf("ledger namespace conflict")
+					return InventoryIdentityConflict{Number: number}
 				}
 				if err = b.Reserve(1024); err != nil {
 					return err
@@ -498,4 +536,39 @@ func inventoryObjectSHA(s string) bool {
 		}
 	}
 	return true
+}
+
+// InventoryIdentityConflict identifies an ambiguous ledger entry.
+type InventoryIdentityConflict struct{ Number int }
+
+func (e InventoryIdentityConflict) Error() string { return "ledger namespace conflict" }
+
+// VerifyIssueIdentity confirms an issue number on the selected repository.
+func (g *GitHubTracker) VerifyIssueIdentity(ctx context.Context, b InventoryBudget, number int) error {
+	if g.inventoryClient == nil || number < 1 {
+		return fmt.Errorf("issue identity unavailable")
+	}
+	response, err := g.inventoryClient.RequestWithContext(ctx, "GET", fmt.Sprintf("repos/%s/%s/issues/%d", g.owner, g.repo, number), nil)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("issue identity unavailable")
+	}
+	d, err := inventoryDecoder(ctx, response.Body, b)
+	if err != nil {
+		return err
+	}
+	var issue struct {
+		Number      int
+		PullRequest json.RawMessage `json:"pull_request"`
+	}
+	if err := d.Decode(&issue); err != nil {
+		return err
+	}
+	if issue.Number != number || len(issue.PullRequest) != 0 {
+		return fmt.Errorf("issue identity mismatch")
+	}
+	return endJSON(d)
 }

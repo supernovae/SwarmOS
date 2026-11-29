@@ -199,15 +199,22 @@ func ObservationCommand(ctx context.Context, root string, args ...string) (*exec
 	if len(args) == 3 && args[0] == "for-each-ref" && args[1] == "--format=%(refname)" && args[2] == "refs/heads/swarm/" {
 		valid = true
 	}
+	object := ""
 	if len(args) == 2 && args[0] == "show" {
-		object, ok := strings.CutSuffix(args[1], ":state.json")
-		if ok && (len(object) == 40 || len(object) == 64) {
-			valid = true
-			for _, c := range object {
-				if c < '0' || c > '9' {
-					if c < 'a' || c > 'f' {
-						valid = false
-					}
+		object, _ = strings.CutSuffix(args[1], ":state.json")
+		if object == args[1] {
+			object = ""
+		}
+	}
+	if len(args) == 3 && args[0] == "cat-file" && args[1] == "commit" {
+		object = args[2]
+	}
+	if len(object) == 40 || len(object) == 64 {
+		valid = true
+		for _, c := range object {
+			if c < '0' || c > '9' {
+				if c < 'a' || c > 'f' {
+					valid = false
 				}
 			}
 		}
@@ -229,7 +236,7 @@ func ObservationCommand(ctx context.Context, root string, args ...string) (*exec
 	}
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = root
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_CONFIG_COUNT=4", "GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_VALUE_0=" + os.DevNull, "GIT_CONFIG_KEY_1=core.fsmonitor", "GIT_CONFIG_VALUE_1=false", "GIT_CONFIG_KEY_2=gc.auto", "GIT_CONFIG_VALUE_2=0", "GIT_CONFIG_KEY_3=maintenance.auto", "GIT_CONFIG_VALUE_3=false"}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_CONFIG_COUNT=4", "GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_VALUE_0=" + os.DevNull, "GIT_CONFIG_KEY_1=core.fsmonitor", "GIT_CONFIG_VALUE_1=false", "GIT_CONFIG_KEY_2=gc.auto", "GIT_CONFIG_VALUE_2=0", "GIT_CONFIG_KEY_3=maintenance.auto", "GIT_CONFIG_VALUE_3=false"}
 	return cmd, nil
 }
 

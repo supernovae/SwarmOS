@@ -253,6 +253,10 @@ func (r *workRun) validationRoundWithReuse(round int, reuseChecks bool) (paused 
 var errTransientValidationStopped = errors.New("transient validation retry stopped")
 
 func (r *workRun) validateChecks(version string) (*validation.ValidationReport, error) {
+	validate := r.e.validateRequiredChecks
+	if validate == nil {
+		validate = validation.Validate
+	}
 	opts := validation.ValidateOptions{Version: version, ClaimID: r.st.Lease.ClaimID, BaseSHA: r.st.BaseSHA, ForkMode: r.forkMode, OnProgress: r.progress.observeCheck, LookupEnv: r.e.LookupEnv, DependencyPolicy: r.e.DependencyPolicy}
 	identity := func() (string, string, error) {
 		head, err := gitcredential.Output(r.ctx, r.wtPath, "rev-parse", "--verify", "HEAD^{commit}")
@@ -267,7 +271,7 @@ func (r *workRun) validateChecks(version string) (*validation.ValidationReport, 
 		return h, tree, err
 	}
 	head, tree, identityErr := identity()
-	report, err := validation.Validate(r.ctx, r.wtPath, r.pre.WorkUnit, opts)
+	report, err := validate(r.ctx, r.wtPath, r.pre.WorkUnit, opts)
 	eligible := func(report *validation.ValidationReport, err error) bool {
 		var limit *validation.LimitError
 		return r.ctx.Err() == nil && errors.Is(err, validation.ErrRequiredCheckFailed) && !errors.As(err, &limit) && report != nil && !report.Passed && report.Limit == "" && report.Artifact.Metadata[validation.ChecksSkippedKey] != "skipped" && report.Repair.RetryWithoutRepair()
@@ -292,7 +296,7 @@ func (r *workRun) validateChecks(version string) (*validation.ValidationReport, 
 	if guardErr != nil || h != head || t != tree {
 		return stop(errors.Join(guardErr, errors.New("validation candidate changed before transient retry")))
 	}
-	report, err = validation.Validate(r.ctx, r.wtPath, r.pre.WorkUnit, opts)
+	report, err = validate(r.ctx, r.wtPath, r.pre.WorkUnit, opts)
 	h, t, guardErr = identity()
 	if guardErr != nil || h != head || t != tree {
 		return stop(errors.Join(guardErr, errors.New("validation candidate changed during transient retry")))

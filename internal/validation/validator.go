@@ -959,7 +959,8 @@ func (r *checkRunner) runCheck(ctx context.Context, name, command string, durati
 		outcome.OutputTail, outcome.FailingTests = output.diagnostics()
 		outcome.goFailures = output.evidence(command)
 		var exitErr *exec.ExitError
-		outcome.InfrastructureError = !errors.As(runErr, &exitErr)
+		hasExit := errors.As(runErr, &exitErr)
+		outcome.InfrastructureError = !hasExit || errors.Is(runErr, sandbox.ErrNativePreExec)
 		label := sandbox.NativeFailureCause(runErr)
 		if label == "" && outcome.InfrastructureError && outcome.Outcome == "failure" && ctx.Err() == nil {
 			label = "infrastructure failure"
@@ -990,7 +991,7 @@ func (r *checkRunner) runCheck(ctx context.Context, name, command string, durati
 			outcome.OutputTail = tail + line
 		}
 		outcome.ExitCode = 1
-		if exitErr != nil {
+		if hasExit {
 			outcome.ExitCode = exitErr.ExitCode()
 		}
 	}

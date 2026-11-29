@@ -2,7 +2,6 @@ package validation
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1475,7 +1474,7 @@ func TestFormatInfrastructureCause(t *testing.T) {
 
 func TestRequiredCheckInfrastructureCause(t *testing.T) {
 	secret := "/home/synthetic-user/private synthetic-host ENV=secret\x1b[31m\n"
-	cmd := exec.Command("sh", "-c", "printf command-marker; exit 7")
+	cmd := exec.Command("sh", "-c", "printf 'native pre-exec handshake: command-marker'; exit 7")
 	commandOutput, exitErr := cmd.CombinedOutput()
 	if exitErr == nil {
 		t.Fatal("expected exit error")
@@ -1486,9 +1485,9 @@ func TestRequiredCheckInfrastructureCause(t *testing.T) {
 		infra               bool
 		code                int
 	}{
-		{"handshake", "helper stderr", "native pre-exec handshake", errors.Join(fmt.Errorf("native pre-exec handshake: %w", errors.New(secret)), exitErr), false, 7},
+		{"handshake", string(commandOutput), "native pre-exec handshake", errors.Join(fmt.Errorf("%w: %w", sandbox.ErrNativePreExec, errors.New(secret)), exitErr), true, 7},
 		{"generic", "helper stderr\n", "infrastructure failure", errors.New(secret), true, 1},
-		{"long", strings.Repeat("helper line\n", 10000), "native pre-exec handshake", fmt.Errorf("native pre-exec handshake: %w", errors.New(secret)), true, 1},
+		{"long", strings.Repeat("helper line\n", 10000), "native pre-exec handshake", fmt.Errorf("%w: %w", sandbox.ErrNativePreExec, errors.New(secret)), true, 1},
 		{"command_exit", string(commandOutput), "", exitErr, false, 7},
 		{"success", "success marker", "", nil, false, 0},
 	} {
@@ -1500,6 +1499,12 @@ func TestRequiredCheckInfrastructureCause(t *testing.T) {
 			got, err := r.runCheck(t.Context(), tc.name, "fixture", time.Minute, nil)
 			if err != tc.err || got.InfrastructureError != tc.infra || got.ExitCode != tc.code {
 				t.Fatalf("classification: %+v %v", got, err)
+			}
+			if tc.name == "handshake" {
+				summary := diagnoseRepair(t.Context(), r, &ValidationReport{CheckOutcomes: []CheckRunOutcome{got}})
+				if len(summary.FailedChecks) != 1 || !summary.FailedChecks[0].InfrastructureError || summary.FailedChecks[0].ExitCode != 7 || !summary.RetryWithoutRepair() {
+					t.Fatalf("startup evidence did not survive repair diagnosis: %+v", summary)
+				}
 			}
 			if tc.label == "" {
 				if got.Output != tc.output || strings.Contains(got.OutputTail, "infrastructure cause") {
@@ -1524,44 +1529,4 @@ func TestRequiredCheckInfrastructureCause(t *testing.T) {
 			}
 		})
 	}
-	t.Run("real_launch", func(t *testing.T) {
-		if runtime.GOOS != "linux" {
-			t.Skip("native control fixture requires Linux")
-		}
-		dir := t.TempDir()
-		binary := filepath.Join(dir, "sandbox.test")
-		build := exec.Command("go", "test", "-c", "-o", binary, "../sandbox")
-		if out, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("build fixture: %v: %s", err, out)
-		}
-		resultPath := filepath.Join(dir, "result.json")
-		r := &checkRunner{worktree: dir, home: dir, runCommand: func(ctx context.Context, _ string, _ time.Duration, stdout, stderr io.Writer) error {
-			child := exec.CommandContext(ctx, binary, "-test.run=^TestNativeFailureCause/launch$", "-test.timeout=30s")
-			child.Env = append(os.Environ(), "SWARM_NATIVE_CAUSE_RESULT="+resultPath)
-			if out, err := child.CombinedOutput(); err != nil {
-				t.Fatalf("fixture: %v: %s", err, out)
-			}
-			f, err := os.Open(resultPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer f.Close()
-			var result struct{ Error, Output, Cause string }
-			if err := json.NewDecoder(io.LimitReader(f, 16384)).Decode(&result); err != nil {
-				t.Fatal(err)
-			}
-			// Preserve the actual launch context across the process boundary. Types do
-			// not survive JSON; the sandbox test checks recognition before transport.
-			launchErr := fmt.Errorf("%w", errors.New(result.Error))
-			if sandbox.NativeFailureCause(launchErr) != result.Cause {
-				t.Fatal("bridge changed classification")
-			}
-			io.WriteString(stderr, result.Output)
-			return launchErr
-		}}
-		got, err := r.runCheck(t.Context(), "native", "fixture", time.Minute, nil)
-		if err == nil || !strings.Contains(got.Output, "[swarm: infrastructure cause: native pre-exec handshake]") || !strings.Contains(got.OutputTail, "[swarm: infrastructure cause: native pre-exec handshake]") {
-			t.Fatalf("real launch cause missing: %+v %v", got, err)
-		}
-	})
 }

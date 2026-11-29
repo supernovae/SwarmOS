@@ -972,37 +972,17 @@ type nativeTerminationError struct{ cause error }
 func (e *nativeTerminationError) Error() string { return "terminate native worker: " + e.cause.Error() }
 func (e *nativeTerminationError) Unwrap() error { return e.cause }
 
+// ErrNativePreExec marks a failed handshake before the native payload can run.
+var ErrNativePreExec = errors.New("native pre-exec handshake")
+
 // NativeFailureCause describes a known native launch or teardown failure without
 // exposing the variable context carried by the underlying error.
 func NativeFailureCause(err error) string {
-	termination := false
-	var visit func(error) bool
-	visit = func(err error) bool {
-		if err == nil {
-			return false
-		}
-		if _, ok := err.(*nativeTerminationError); ok {
-			termination = true
-		}
-		if child, ok := err.(interface{ Unwrap() error }); ok {
-			if strings.HasPrefix(err.Error(), "native pre-exec handshake: ") {
-				return true
-			}
-			return visit(child.Unwrap())
-		}
-		if children, ok := err.(interface{ Unwrap() []error }); ok {
-			for _, child := range children.Unwrap() {
-				if visit(child) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	if visit(err) {
+	if errors.Is(err, ErrNativePreExec) {
 		return "native pre-exec handshake"
 	}
-	if termination {
+	var termination *nativeTerminationError
+	if errors.As(err, &termination) {
 		return "native termination"
 	}
 	return ""
@@ -1244,7 +1224,7 @@ func runNativeCommandWithBoundary(ctx context.Context, binary, dir string, env, 
 			scope.Retain()
 		}
 		waitErr := cmd.Wait()
-		return errors.Join(fmt.Errorf("native pre-exec handshake: %w", handshakeErr), waitErr, initialStopErr)
+		return errors.Join(fmt.Errorf("%w: %w", ErrNativePreExec, handshakeErr), waitErr, initialStopErr)
 	}
 	// The helper closes all three control descriptors before exec. Output
 	// forwarding is drained only after the entire scope has stopped.

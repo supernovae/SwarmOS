@@ -310,3 +310,75 @@ func TestStoragePRVisitorFiveThousandRealisticResponses(t *testing.T) {
 	}
 	t.Logf("5000 PRs charged=%d workspace=%d", charged, workspace)
 }
+
+func TestStorageWeeklyReportInventoryIdentityAndLimits(t *testing.T) {
+	t.Run("full last page", func(t *testing.T) {
+		tr := newHTTPGitHubTracker(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("page") != "1" {
+				t.Error("read beyond page limit")
+			}
+			rows := make([]map[string]any, 100)
+			for i := range rows {
+				rows[i] = map[string]any{"number": i + 1, "state": "open"}
+			}
+			writeJSON(t, w, rows)
+		}))
+		b := inventoryTestBudget()
+		b.Pages = 1
+		seen := 0
+		err := tr.VisitPullRequests(t.Context(), b, func(*PullRequest) error { seen++; return nil })
+		if !errors.Is(err, ErrInventoryLimit) || seen != 100 {
+			t.Fatal(seen, err)
+		}
+	})
+	t.Run("mixed namespaces and duplicate issue number", func(t *testing.T) {
+		calls := 0
+		tr := newHTTPGitHubTracker(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			prefix := strings.Split(r.URL.Path, "/matching-refs/")[1]
+			number := 1
+			if calls == 2 {
+				number = 2
+			}
+			var rows []map[string]any
+			for i := 1; i <= number; i++ {
+				rows = append(rows, map[string]any{"ref": fmt.Sprintf("refs/%sissue-%d", prefix, number+1-i),
+					"object": map[string]string{"sha": strings.Repeat("a", 40), "type": "commit"}})
+			}
+			writeJSON(t, w, rows)
+		}))
+		var seen []int
+		err := tr.VisitStateRefs(t.Context(), inventoryTestBudget(), func(n int, _ string) error { seen = append(seen, n); return nil })
+		var conflict InventoryIdentityConflict
+		if !errors.As(err, &conflict) || conflict.Number != 1 || fmt.Sprint(seen) != "[1 2]" {
+			t.Fatal(seen, err)
+		}
+	})
+	t.Run("local duplicate and atomic replacement", func(t *testing.T) {
+		root := t.TempDir()
+		tr := NewLocalTracker(root)
+		if err := os.MkdirAll(filepath.Dir(tr.statePath), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(tr.statePath, []byte(`{"issues":{"1":{"number":1},"1":{"number":1}}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.VisitIssueIdentities(t.Context(), inventoryTestBudget(), func(int) error { return nil }); err == nil {
+			t.Fatal("duplicate issue accepted")
+		}
+		data := []byte(`{"issues":{"1":{"number":1}}}`)
+		if err := os.WriteFile(tr.statePath, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		err := tr.VisitIssueIdentities(t.Context(), inventoryTestBudget(), func(int) error {
+			tmp := tr.statePath + ".new"
+			if err := os.WriteFile(tmp, data, 0600); err != nil {
+				return err
+			}
+			return os.Rename(tmp, tr.statePath)
+		})
+		if err == nil {
+			t.Fatal("changed tracker accepted")
+		}
+	})
+}

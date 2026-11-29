@@ -3,15 +3,19 @@ package coordination
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/supernovae/swarmos/internal/gitcredential"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/supernovae/swarmos/internal/gitcredential"
 	"github.com/supernovae/swarmos/internal/safefs"
 )
 
@@ -128,6 +132,70 @@ func (s *GitStore) LoadInventoryObject(ctx context.Context, sha string, reserve 
 		return nil, fmt.Errorf("pinned inventory object %s unavailable (%s): %w", sha, diagnostics.String(), inventoryWaitError{waitErr})
 	}
 	return data, nil
+}
+
+// InventoryParent reads a single raw CAS commit. It ignores replace refs
+// and shallow traversal metadata and verifies the object against its pinned ID.
+func (s *GitStore) InventoryParent(ctx context.Context, sha string, reserve func(int64) error) (string, error) {
+	const limit = 64 << 10
+	if !inventorySHA(sha) || reserve == nil {
+		return "", fmt.Errorf("invalid inventory object identity")
+	}
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd, err := gitcredential.ObservationCommand(child, s.root, "cat-file", "commit", sha)
+	if err != nil {
+		return "", err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	if err = cmd.Start(); err != nil {
+		return "", err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(out, limit+1))
+	if readErr != nil || len(raw) > limit {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if err := reserve(int64(len(raw))); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if readErr != nil || waitErr != nil || len(raw) > limit {
+		return "", fmt.Errorf("raw inventory commit unavailable")
+	}
+	var digest hash.Hash = sha1.New()
+	if len(sha) == 64 {
+		digest = sha256.New()
+	}
+	fmt.Fprintf(digest, "commit %d%c", len(raw), 0)
+	digest.Write(raw)
+	if hex.EncodeToString(digest.Sum(nil)) != sha {
+		return "", fmt.Errorf("inventory commit hash mismatch")
+	}
+	headers, _, ok := bytes.Cut(raw, []byte("\n\n"))
+	if !ok {
+		return "", fmt.Errorf("invalid inventory commit headers")
+	}
+	tree, headers, _ := bytes.Cut(headers, []byte("\n"))
+	treeID, ok := strings.CutPrefix(string(tree), "tree ")
+	if !ok || len(treeID) != len(sha) || !inventorySHA(treeID) {
+		return "", fmt.Errorf("invalid inventory tree")
+	}
+	parent := ""
+	for _, line := range bytes.Split(headers, []byte("\n")) {
+		if id, ok := strings.CutPrefix(string(line), "parent "); ok {
+			if parent != "" || len(id) != len(sha) || !inventorySHA(id) {
+				return "", fmt.Errorf("invalid inventory parent")
+			}
+			parent = id
+		}
+	}
+	return parent, nil
 }
 
 func decodeInventory(ctx context.Context, r io.Reader, max int64, reserve func(int64) error, decoders []InventoryDecoder) ([]byte, error) {

@@ -355,3 +355,56 @@ func TestGitInventorySnapshotLimits(t *testing.T) {
 		}
 	})
 }
+
+func TestWeeklyReportInventoryParent(t *testing.T) {
+	root := gitfixture.Init(t, "", "--bare")
+	reserve := func(int64) error { return nil }
+	tree := strings.TrimSpace(gitfixture.Run(t, root, "mktree"))
+	commit := func(message string, parents ...string) string {
+		args := []string{"commit-tree", tree, "-m", message}
+		for _, parent := range parents {
+			args = append(args, "-p", parent)
+		}
+		return strings.TrimSpace(gitfixture.Run(t, root, args...))
+	}
+	first := commit("first")
+	other := commit("other")
+	tip := commit("tip", first)
+	gitfixture.Run(t, root, "replace", tip, other)
+	store := NewGitStore(root)
+	parent, err := store.InventoryParent(t.Context(), tip, reserve)
+	if err != nil || parent != first {
+		t.Fatal(parent, err)
+	}
+	parent, err = store.InventoryParent(t.Context(), first, reserve)
+	if err != nil || parent != "" {
+		t.Fatal(parent, err)
+	}
+	merge := commit("not a CAS commit", first, other)
+	large := commit(strings.Repeat("x", 65<<10))
+	for _, sha := range []string{merge, large, "HEAD", strings.Repeat("f", 40)} {
+		if _, err := store.InventoryParent(t.Context(), sha, reserve); err == nil {
+			t.Fatal("accepted invalid commit identity")
+		}
+	}
+	refused := errors.New("read budget")
+	if _, err := store.InventoryParent(t.Context(), tip, func(int64) error { return refused }); !errors.Is(err, refused) {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := store.InventoryParent(ctx, tip, reserve); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	object := filepath.Join(root, "objects", first[:2], first[2:])
+	if err := os.Remove(object); err != nil {
+		t.Fatal(err)
+	}
+	parent, err = store.InventoryParent(t.Context(), tip, reserve)
+	if err != nil || parent != first {
+		t.Fatal(parent, err)
+	}
+	if _, err := store.InventoryParent(t.Context(), parent, reserve); err == nil {
+		t.Fatal("missing parent accepted")
+	}
+}

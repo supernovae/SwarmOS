@@ -119,7 +119,13 @@ func NewGitHubTrackerWithTransport(owner, repo, token string, base http.RoundTri
 	if err != nil {
 		return nil, err
 	}
-	return NewGitHubTrackerWithClient(owner, repo, client), nil
+	inventory, err := newInventoryRESTClient(api.ClientOptions{
+		Host: "github.com", AuthToken: token, Timeout: githubRequestTimeout, Transport: base,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &GitHubTracker{owner: owner, repo: repo, client: client, inventoryClient: inventory}, nil
 }
 
 func (g *GitHubTracker) UpstreamRepo() string {

@@ -213,11 +213,17 @@ func (e *Engine) linkedStateForPR(ctx context.Context, pr *tracker.PullRequest) 
 		if err != nil {
 			return nil, 0, err
 		}
-		if st != nil && st.PRNumber == pr.Number {
-			return st, n, nil
+		if st != nil {
+			if number, recorded := recordedPRNumber(st.PRNumber); recorded && number == pr.Number {
+				return st, n, nil
+			}
 		}
 	}
 	return nil, 0, nil
+}
+
+func recordedPRNumber(number int) (int, bool) {
+	return number, number > 0
 }
 
 var lessonSource = regexp.MustCompile(`\s*\(learned in #\d+(?:, PR #\d+)?\)$`)

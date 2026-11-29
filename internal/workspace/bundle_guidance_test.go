@@ -429,12 +429,13 @@ func TestBundleGuidanceCleanupFailsClosed(t *testing.T) {
 func TestBundleWorkUnitAndOrdering(t *testing.T) {
 	t.Parallel()
 	repo, base := guidanceRepo(t, map[string]string{".swarm/skills/all.md": "---\nroles: [\"*\"]\n---\n# Everyone\n\nall-body-marker\n"})
-	taskMarkers := []string{"order-title", "order-objective", "order-constraint", "order-acceptance"}
+	taskMarkers := []string{"order-title", "order-objective", "order-constraint", "order-acceptance", "internal/catalog/future.go"}
 	review := []contract.Artifact{{Type: contract.ArtifactReview, Verdict: "CHANGES_REQUESTED", Producer: "mock", Body: "review-artifact-marker"}}
 	for _, role := range guidanceRoles {
 		for _, pr := range []int{0, 41} {
 			t.Run(fmt.Sprintf("%s/pr=%d", role, pr), func(t *testing.T) {
 				wu := guidanceWorkUnit("order")
+				wu.ExpectedWrites = []string{"internal/catalog/future.go"}
 				var arts []contract.Artifact
 				if role == "planner" {
 					arts = review

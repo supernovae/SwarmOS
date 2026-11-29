@@ -446,7 +446,7 @@ func TestIssueEditBackendGitHub(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr := tracker.NewGitHubTrackerWithClient("octo", "swarm", client)
-	out, err := runEdit(f, tr, time.Now(), fmt.Sprint(i.Number), "--objective", "new objective", "--title", "new title")
+	out, err := runEdit(f, tr, time.Now(), fmt.Sprint(i.Number), "--objective", "new objective", "--title", "new title", "--write-path", "internal/catalog/future.go")
 	if err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
@@ -456,6 +456,11 @@ func TestIssueEditBackendGitHub(t *testing.T) {
 	if reads != 2 || patches != 2 || labelWrites != 2 || current.Title != "new title" || !strings.Contains(current.Body, "new objective") {
 		t.Fatalf("reads=%d patches=%d labels=%d issue=%+v", reads, patches, labelWrites, current)
 	}
+	parsed, err := contract.ParseWorkUnitFromIssue(i.Number, current.Title, current.Body)
+	if err != nil || len(parsed.ExpectedWrites) != 1 || parsed.ExpectedWrites[0] != "internal/catalog/future.go" {
+		t.Fatalf("GitHub edit declaration: %+v, %v", parsed, err)
+	}
+
 	after, _, err := store.Load(ctx, i.Number)
 	if err != nil || string(after) != string(data) {
 		t.Fatalf("state mutated: %v", err)

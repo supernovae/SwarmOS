@@ -46,7 +46,7 @@ func TestNativeProjectionDecomposition(t *testing.T) {
 	for _, sequential := range []bool{false, true} {
 		t.Run(map[bool]string{false: "parallel", true: "sequential"}[sequential], func(t *testing.T) {
 			root, eng, local := setupProjectPlanTestRepo(t)
-			wu := &contract.WorkUnit{ID: "parent", Objective: "Deliver parent feature", Acceptance: []string{"First part works", "Second part works"}, Constraints: []string{}, Workflow: "feature", Gate: "none"}
+			wu := &contract.WorkUnit{ID: "parent", Objective: "Deliver parent feature", ExpectedWrites: []string{"parent.go"}, Acceptance: []string{"First part works", "Second part works"}, Constraints: []string{}, Workflow: "feature", Gate: "none"}
 			parent, err := local.CreateIssue(t.Context(), "parent", contract.FormatIssueMarkdown(wu), nil)
 			if err != nil {
 				t.Fatal(err)
@@ -56,7 +56,7 @@ func TestNativeProjectionDecomposition(t *testing.T) {
 			}
 			p := &projectionTracker{Tracker: local, failProjection: true}
 			eng.Tracker = p
-			subs := []contract.WorkUnit{{Title: "one", Objective: "Deliver first part", Acceptance: []string{"First works"}, DependsOn: []int{77, 77}}, {Title: "two", Objective: "Deliver second part", Acceptance: []string{"Second works"}, DependsOn: []int{78}}}
+			subs := []contract.WorkUnit{{Title: "one", Objective: "Deliver first part", Acceptance: []string{"First works"}, ExpectedWrites: []string{"internal/catalog/future.go"}, DependsOn: []int{77, 77}}, {Title: "two", Objective: "Deliver second part", Acceptance: []string{"Second works"}, DependsOn: []int{78}}}
 			var warnings []string
 			children, err := eng.DecomposeIssue(t.Context(), root, parent.Number, subs, sequential, func(s string) { warnings = append(warnings, s) })
 			if err != nil || len(children) != 2 {
@@ -74,9 +74,14 @@ func TestNativeProjectionDecomposition(t *testing.T) {
 			}
 			stored, _ := local.GetIssue(t.Context(), children[0].Number)
 			parsed, err := contract.ParseWorkUnitFromIssue(stored.Number, stored.Title, stored.Body)
-			if err != nil || !reflect.DeepEqual(parsed.DependsOn, []int{77}) || stored.Body != children[0].Body {
+			if err != nil || !reflect.DeepEqual(parsed.DependsOn, []int{77}) || !reflect.DeepEqual(parsed.ExpectedWrites, subs[0].ExpectedWrites) || stored.Body != children[0].Body {
 				t.Fatalf("body changed: %v %v", parsed, err)
 			}
+			second, err := contract.ParseWorkUnitFromIssue(children[1].Number, children[1].Title, children[1].Body)
+			if err != nil || len(second.ExpectedWrites) != 0 {
+				t.Fatalf("child inherited parent writes: %+v, %v", second, err)
+			}
+
 			p.failProjection = false
 			retry, err := eng.DecomposeIssue(t.Context(), root, parent.Number, subs, sequential)
 			if err != nil || len(retry) != 2 || retry[0].Number != children[0].Number {

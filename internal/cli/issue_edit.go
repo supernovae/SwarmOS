@@ -37,7 +37,7 @@ type issueEditPreview struct {
 
 func newIssueEditCmd(opts *RootOptions) *cobra.Command {
 	var title, objective, workflowName, gate, size, uncertainty, risk string
-	var constraints, acceptance []string
+	var constraints, acceptance, writes []string
 	var depends []int
 	var dryRun, asJSON, allowHarnessChanges bool
 	cmd := &cobra.Command{Use: "edit <issue-number>", Short: "Replace WorkUnit sections after lint and claim checks (--dry-run previews the change)", Args: cobra.ExactArgs(1)}
@@ -91,6 +91,12 @@ func newIssueEditCmd(opts *RootOptions) *cobra.Command {
 		}
 		if cmd.Flags().Changed("acceptance") {
 			edit.Acceptance = &acceptance
+		}
+		if cmd.Flags().Changed("write-path") {
+			if len(writes) == 1 && writes[0] == "" {
+				writes = nil
+			}
+			edit.ExpectedWrites = &writes
 		}
 		if cmd.Flags().Changed("depends-on") {
 			edit.DependsOn = &depends
@@ -228,6 +234,7 @@ func newIssueEditCmd(opts *RootOptions) *cobra.Command {
 	f.StringVar(&title, "title", "", "Replace the issue title")
 	f.StringVar(&objective, "objective", "", "Replace the objective")
 	f.StringArrayVar(&constraints, "constraint", nil, "Replace constraints (repeat for each bullet)")
+	f.StringArrayVar(&writes, "write-path", nil, "Replace expected repository-relative paths (repeatable, use --write-path= to clear)")
 	f.StringArrayVar(&acceptance, "acceptance", nil, "Replace acceptance criteria (repeat for each criterion)")
 	f.IntSliceVar(&depends, "depends-on", nil, "Replace prerequisite issue numbers; empty clears the list")
 	f.Lookup("depends-on").Value = &emptyIntSliceValue{f.Lookup("depends-on").Value}

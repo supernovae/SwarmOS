@@ -2,8 +2,8 @@ package workflow
 
 import (
 	"fmt"
-	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -144,28 +144,29 @@ func WorkUnitTouchpoints(repoRoot string, wu *contract.WorkUnit) []string {
 	return extractTouchpoints(repoRoot, wu.Title+"\n"+wu.Objective+"\n"+strings.Join(wu.Acceptance, "\n"))
 }
 
-// TouchpointOverlap is an advisory measure of how much a candidate's likely
-// touchpoints collide with work already in flight. It never blocks a claim.
+// TouchpointOverlap describes confirmed conflicts and comparisons with unknown writes.
 type TouchpointOverlap struct {
-	Score  int      `json:"score"`
-	Issues []int    `json:"overlaps_with,omitempty"`
-	Paths  []string `json:"paths,omitempty"`
+	Score       int      `json:"score" yaml:"score"`
+	Issues      []int    `json:"overlaps_with,omitempty" yaml:"overlaps_with,omitempty"`
+	Paths       []string `json:"paths,omitempty" yaml:"paths,omitempty"`
+	WritesKnown bool     `json:"writes_known" yaml:"writes_known"`
+	UnknownWith []int    `json:"unknown_with,omitempty" yaml:"unknown_with,omitempty"`
 }
 
-// AssessTouchpointOverlap scores a candidate by the number of distinct
-// in-flight issues whose touchpoints overlap its own. Touchpoints overlap when
-// they are equal, one is a directory ancestor of the other, or both are Go
-// files in the same package directory. Paths lists the candidate touchpoints
-// that matched, so callers can explain the score.
 func AssessTouchpointOverlap(candidate []string, inFlight map[int][]string) TouchpointOverlap {
-	var out TouchpointOverlap
+	out := TouchpointOverlap{WritesKnown: len(candidate) > 0}
 	paths := make(map[string]bool)
-	for issue, tps := range inFlight {
+	for issue, writes := range inFlight {
+		if len(candidate) == 0 || len(writes) == 0 {
+			out.UnknownWith = append(out.UnknownWith, issue)
+			continue
+		}
 		matched := false
-		for _, x := range candidate {
-			for _, y := range tps {
-				if touchpointsOverlap(x, y) {
-					matched, paths[normalizeTouchpoint(x)] = true, true
+		for _, a := range candidate {
+			for _, b := range writes {
+				if a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/") {
+					matched, paths[a] = true, true
+					break
 				}
 			}
 		}
@@ -174,29 +175,13 @@ func AssessTouchpointOverlap(candidate []string, inFlight map[int][]string) Touc
 		}
 	}
 	sort.Ints(out.Issues)
+	sort.Ints(out.UnknownWith)
 	for p := range paths {
 		out.Paths = append(out.Paths, p)
 	}
 	sort.Strings(out.Paths)
 	out.Score = len(out.Issues)
 	return out
-}
-
-func normalizeTouchpoint(p string) string {
-	return path.Clean(strings.ReplaceAll(p, "\\", "/"))
-}
-
-func touchpointsOverlap(a, b string) bool {
-	a, b = normalizeTouchpoint(a), normalizeTouchpoint(b)
-	for _, p := range []string{a, b} {
-		if p == "." || p == ".." || strings.HasPrefix(p, "../") || strings.HasPrefix(p, "/") {
-			return false
-		}
-	}
-	if a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/") {
-		return true
-	}
-	return path.Ext(a) == ".go" && path.Ext(b) == ".go" && path.Dir(a) == path.Dir(b)
 }
 
 // AssessWorkUnitDimensions assesses a parsed WorkUnit, deriving touchpoints from its
@@ -210,7 +195,7 @@ func AssessWorkUnitDimensions(repoRoot string, wu *contract.WorkUnit, spec *cont
 		Workflow:    wu.Workflow,
 		DependsOn:   wu.DependsOn,
 		Touchpoints: tps,
-		Protected:   touchesProtectedPath(tps, spec),
+		Protected:   touchesProtectedPath(append(slices.Clone(tps), wu.ExpectedWrites...), spec),
 	})
 }
 

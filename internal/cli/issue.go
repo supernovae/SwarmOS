@@ -24,7 +24,7 @@ func newIssueCmd(rootOpts *RootOptions) *cobra.Command {
 		RunE:  func(cmd *cobra.Command, args []string) error { return cmd.Help() },
 	}
 	var title, objective, workflowName, gate, size, uncertainty, risk string
-	var constraints, acceptance, capabilities []string
+	var constraints, acceptance, capabilities, writes []string
 	var ready, allowHarnessChanges bool
 	var dependsOn []int
 	var parentIssue int
@@ -43,8 +43,12 @@ func newIssueCmd(rootOpts *RootOptions) *cobra.Command {
 		if constraints == nil {
 			constraints = []string{}
 		}
-		wu := &contract.WorkUnit{ID: "ISSUE-NEW", ParentIssue: parentIssue, DependsOn: dependsOn, RequiredCapabilities: capabilities, Title: title, Objective: objective, Constraints: constraints, Acceptance: acceptance, Workflow: workflowName, Gate: contract.GateMode(gate), AllowHarnessChanges: allowHarnessChanges, Size: size, Uncertainty: uncertainty, Risk: risk}
+		wu := &contract.WorkUnit{ID: "ISSUE-NEW", ParentIssue: parentIssue, DependsOn: dependsOn, RequiredCapabilities: capabilities, ExpectedWrites: writes, Title: title, Objective: objective, Constraints: constraints, Acceptance: acceptance, Workflow: workflowName, Gate: contract.GateMode(gate), AllowHarnessChanges: allowHarnessChanges, Size: size, Uncertainty: uncertainty, Risk: risk}
 		if err := contract.ValidateWorkUnit(wu); err != nil {
+			return err
+		}
+		body, err := contract.FormatIssueMarkdownWithWriteCheck(wu)
+		if err != nil {
 			return err
 		}
 		tr, err := rootOpts.resolveTracker(cmd)
@@ -60,7 +64,7 @@ func newIssueCmd(rootOpts *RootOptions) *cobra.Command {
 		if ready {
 			initialLabels = []string{}
 		}
-		iss, err := tr.CreateIssue(cmd.Context(), title, contract.FormatIssueMarkdown(wu), initialLabels)
+		iss, err := tr.CreateIssue(cmd.Context(), title, body, initialLabels)
 		if err != nil {
 			return err
 		}
@@ -97,6 +101,7 @@ func newIssueCmd(rootOpts *RootOptions) *cobra.Command {
 	createCmd.Flags().StringVar(&title, "title", "", "Issue title")
 	createCmd.Flags().StringVar(&objective, "objective", "", "WorkUnit objective")
 	createCmd.Flags().StringArrayVar(&constraints, "constraint", nil, "Constraint bullet (may be specified multiple times)")
+	createCmd.Flags().StringArrayVar(&writes, "write-path", nil, "Expected repository-relative file or directory (repeatable)")
 	createCmd.Flags().StringArrayVar(&acceptance, "acceptance", nil, "Acceptance criterion (may be specified multiple times)")
 	createCmd.Flags().StringVar(&workflowName, "workflow", "feature", "Workflow name (feature, bugfix, refactor)")
 	createCmd.Flags().StringVar(&gate, "gate", "", "Plan review gate (none, agent, human; omitted inherits policy)")

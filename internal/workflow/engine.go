@@ -990,7 +990,7 @@ func (e *Engine) PrepareDecomposition(ctx context.Context, root string, n int, s
 		}
 		subs = nil
 		for _, c := range proposals {
-			subs = append(subs, contract.WorkUnit{ID: c.ID, Title: c.Title, Objective: c.Objective, Acceptance: c.Acceptance, Size: c.Size, Uncertainty: c.Uncertainty, Risk: c.Risk})
+			subs = append(subs, contract.WorkUnit{ID: c.ID, Title: c.Title, Objective: c.Objective, Acceptance: c.Acceptance, ExpectedWrites: c.ExpectedWrites, Size: c.Size, Uncertainty: c.Uncertainty, Risk: c.Risk})
 		}
 	} else {
 		if len(subs) == 0 {
@@ -1055,7 +1055,12 @@ func validateDecompositionChild(w contract.WorkUnit) error {
 	if err != nil {
 		return err
 	}
-	if parsed.Objective != strings.TrimSpace(w.Objective) || !slices.Equal(parsed.Acceptance, w.Acceptance) || !slices.Equal(parsed.Constraints, w.Constraints) || parsed.ParentIssue != w.ParentIssue || parsed.Workflow != w.Workflow || parsed.Gate != w.Gate || !slices.Equal(parsed.RequiredCapabilities, w.RequiredCapabilities) || parsed.AllowHarnessChanges != w.AllowHarnessChanges || parsed.Risk != w.Risk || parsed.Size != w.Size || parsed.Uncertainty != w.Uncertainty || parsed.BaseBranch != w.BaseBranch {
+	if parsed.Objective != strings.TrimSpace(w.Objective) || !slices.Equal(parsed.Acceptance, w.Acceptance) ||
+		!slices.Equal(parsed.Constraints, w.Constraints) || parsed.ParentIssue != w.ParentIssue ||
+		parsed.Workflow != w.Workflow || parsed.Gate != w.Gate ||
+		!slices.Equal(parsed.RequiredCapabilities, w.RequiredCapabilities) ||
+		!slices.Equal(parsed.ExpectedWrites, w.ExpectedWrites) || parsed.AllowHarnessChanges != w.AllowHarnessChanges ||
+		parsed.Risk != w.Risk || parsed.Size != w.Size || parsed.Uncertainty != w.Uncertainty || parsed.BaseBranch != w.BaseBranch {
 		return fmt.Errorf("proposal text changes the formatted WorkUnit contract")
 	}
 	return nil

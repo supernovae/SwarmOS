@@ -322,7 +322,7 @@ func TestIssue83AuthenticatedIssueSubmitPublishesStager(t *testing.T) {
 	if err := lease.SaveClaimToken(f.root, number, claimed.Lease.ClaimID, claimed.BaseSHA); err != nil {
 		t.Fatal(err)
 	}
-	_, unit, err := loadWorkUnit(t.Context(), tr, number)
+	_, unit, err := loadWorkUnit(t.Context(), tr, number, ".", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

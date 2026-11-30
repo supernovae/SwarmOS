@@ -182,7 +182,7 @@ func (m *Manager) reconcileCheckpoint(ctx context.Context, n int, owner, expecte
 	if err != nil {
 		return nil, err
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+	wu, err := m.ResolveWorkUnit(ctx, st, issue)
 	if err != nil {
 		return nil, err
 	}

@@ -305,7 +305,7 @@ func (e *Engine) executeCheckpointPlan(ctx context.Context, opts WorkOptions) (o
 	if err != nil {
 		return nil, err
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(opts.IssueNumber, issue.Title, issue.Body)
+	wu, err := e.LeaseManager.ResolveWorkUnit(ctx, p.State, issue)
 	if err != nil {
 		return nil, err
 	}

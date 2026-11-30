@@ -81,23 +81,74 @@ func (g *GitHubTracker) ListBlockedBy(ctx context.Context, n int) ([]BlockedByRe
 	}
 	out := make([]BlockedByReference, 0, len(rows))
 	for _, row := range rows {
-		ref, err := IssueReference(row.HTMLURL)
-		if err != nil && row.RepositoryURL != "" {
-			u, e := url.Parse(row.RepositoryURL)
-			if e == nil && u.Scheme == "https" && u.Host != "" && u.RawQuery == "" && u.Fragment == "" && u.User == nil {
-				p := strings.Split(strings.Trim(u.Path, "/"), "/")
-				if len(p) >= 3 && p[len(p)-3] == "repos" && p[len(p)-2] != "" && p[len(p)-1] != "" && row.Number > 0 {
-					ref = BlockedByReference{Owner: p[len(p)-2], Repo: p[len(p)-1], Number: row.Number, HTMLURL: row.HTMLURL}
-					err = nil
-				}
-			}
-		}
-		if err != nil || ref.Number != row.Number || row.ID <= 0 {
-			return nil, fmt.Errorf("blocked-by #%d contains incomplete issue identity", n)
+		ref, err := nativeDependencyReference(row)
+		if err != nil {
+			return nil, fmt.Errorf("blocked-by #%d: %w", n, err)
 		}
 		out = append(out, ref)
 	}
 	return out, nil
+}
+
+func nativeDependencyReference(row nativeDependency) (BlockedByReference, error) {
+	ref, err := IssueReference(row.HTMLURL)
+	if err != nil && row.RepositoryURL != "" {
+		u, e := url.Parse(row.RepositoryURL)
+		if e == nil && u.Scheme == "https" && u.Host != "" && u.RawQuery == "" && u.Fragment == "" && u.User == nil {
+			p := strings.Split(strings.Trim(u.Path, "/"), "/")
+			if len(p) >= 3 && p[len(p)-3] == "repos" && p[len(p)-2] != "" && p[len(p)-1] != "" && row.Number > 0 {
+				ref = BlockedByReference{Owner: p[len(p)-2], Repo: p[len(p)-1], Number: row.Number, HTMLURL: row.HTMLURL}
+				err = nil
+			}
+		}
+	}
+	if err != nil || ref.Number != row.Number || row.ID <= 0 {
+		return BlockedByReference{}, fmt.Errorf("incomplete blocked-by issue identity")
+	}
+	return ref, nil
+}
+
+// RemoveRoadmapDependency removes only a verified same-repository issue ID.
+func (g *GitHubTracker) RemoveRoadmapDependency(ctx context.Context, n, dependency int) error {
+	find := func() (int64, error) {
+		rows, err := g.blockedByRows(ctx, n)
+		if err != nil {
+			return 0, err
+		}
+		var id int64
+		for _, row := range rows {
+			ref, err := nativeDependencyReference(row)
+			if err != nil {
+				return 0, err
+			}
+			if ref.Number != dependency || !strings.EqualFold(ref.Owner, g.owner) || !strings.EqualFold(ref.Repo, g.repo) {
+				continue
+			}
+			if id != 0 && id != row.ID {
+				return 0, fmt.Errorf("blocked-by #%d has conflicting native identities for issue #%d", n, dependency)
+			}
+			id = row.ID
+		}
+		return id, nil
+	}
+	observedID, err := find()
+	if err != nil || observedID == 0 {
+		return err
+	}
+	id, err := g.nativeIssueID(ctx, dependency)
+	if err != nil {
+		return err
+	}
+	if id != observedID {
+		return fmt.Errorf("blocked-by #%d has conflicting native identity for issue #%d", n, dependency)
+	}
+	endpoint := fmt.Sprintf("%s/%d", g.dependencyPath(n), id)
+	err = g.client.DoWithContext(ctx, "DELETE", endpoint, nil, nil)
+	remaining, observeErr := find()
+	if observeErr == nil && remaining == 0 {
+		return nil
+	}
+	return errors.Join(fmt.Errorf("obsolete blocked-by #%d -> #%d was not verified removed", n, dependency), err, observeErr)
 }
 
 func (g *GitHubTracker) nativeIssueID(ctx context.Context, n int) (int64, error) {
@@ -109,8 +160,8 @@ func (g *GitHubTracker) nativeIssueID(ctx context.Context, n int) (int64, error)
 	if err := g.client.DoWithContext(ctx, "GET", path, nil, &row); err != nil {
 		return 0, err
 	}
-	if row.ID <= 0 {
-		return 0, fmt.Errorf("issue #%d missing database id", n)
+	if row.ID <= 0 || row.Number != 0 && row.Number != n {
+		return 0, fmt.Errorf("issue #%d has missing or conflicting database identity", n)
 	}
 	return row.ID, nil
 }

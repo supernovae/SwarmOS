@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/cli/go-gh/v2/pkg/api"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/supernovae/swarmos/internal/contract"
+	"github.com/supernovae/swarmos/internal/coordination"
 	"github.com/supernovae/swarmos/internal/tracker"
 )
 
@@ -135,6 +136,9 @@ func jsonNumber(n int) string { b, _ := json.Marshal(n); return string(b) }
 func TestNativeProjectionLintOutput(t *testing.T) {
 	t.Parallel()
 	f := newCLIFixture(t)
+	addTestOrigin(t, f)
+	origin := prGit(t, f.root, "remote", "get-url", "origin")
+	beforeRefs := prGit(t, origin, "show-ref")
 	wu := &contract.WorkUnit{ID: "test", Objective: "Deliver dependent feature", Acceptance: []string{"Feature works"}, Constraints: []string{}, Workflow: "feature", Gate: "none", DependsOn: []int{7, 8}}
 	issue := &tracker.Issue{Number: 11, Title: "feature", Body: contract.FormatIssueMarkdown(wu), HTMLURL: "https://github.com/octo/swarm/issues/11"}
 	fake, tr := newFakeGitHubTracker(t, issue)
@@ -160,6 +164,9 @@ func TestNativeProjectionLintOutput(t *testing.T) {
 				t.Fatalf("%s %v", out, err)
 			}
 		}
+	}
+	if afterRefs := prGit(t, origin, "show-ref"); afterRefs != beforeRefs {
+		t.Fatalf("lint changed upstream refs: before=%q after=%q", beforeRefs, afterRefs)
 	}
 	if fake.writes != 0 {
 		t.Fatal("lint wrote state")
@@ -264,6 +271,9 @@ func TestNativeProjectionLintHTTPPagination(t *testing.T) {
 		for _, includeLocal := range []bool{false, true} {
 			t.Run(jsonNumber(map[bool]int{false: 0, true: 1}[localFirst])+jsonNumber(map[bool]int{false: 0, true: 1}[includeLocal]), func(t *testing.T) {
 				f := newCLIFixture(t)
+				addTestOrigin(t, f)
+				origin := prGit(t, f.root, "remote", "get-url", "origin")
+				beforeRefs := prGit(t, origin, "show-ref")
 				wu := &contract.WorkUnit{ID: "dependent", Objective: "Deliver feature", Acceptance: []string{"Feature works"}, Constraints: []string{}, Workflow: "feature", Gate: "none", DependsOn: []int{7}}
 				issue := &tracker.Issue{Number: 11, Title: "feature", Body: contract.FormatIssueMarkdown(wu), HTMLURL: "https://github.com/octo/swarm/issues/11"}
 				cross := map[string]any{"id": 9007, "number": 7, "html_url": "https://github.com/other/repo/issues/7"}
@@ -345,10 +355,67 @@ func TestNativeProjectionLintHTTPPagination(t *testing.T) {
 						}
 					}
 				}
+				if afterRefs := prGit(t, origin, "show-ref"); afterRefs != beforeRefs {
+					t.Fatalf("lint changed upstream refs: before=%q after=%q", beforeRefs, afterRefs)
+				}
 				if pages != 4 {
 					t.Fatalf("pagination requests=%d", pages)
 				}
 			})
 		}
+	}
+}
+
+func TestNativeProjectionLintAuthoritativeRefusal(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		wantError string
+	}{
+		{name: "unavailable upstream", wantError: "resolve ledger namespace from upstream default branch"},
+		{name: "malformed ledger", wantError: "invalid authoritative state"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCLIFixture(t)
+			addTestOrigin(t, f)
+			origin := prGit(t, f.root, "remote", "get-url", "origin")
+			wu := &contract.WorkUnit{ID: "dependent", Objective: "Deliver feature", Acceptance: []string{"Feature works"}, Constraints: []string{}, Workflow: "feature", Gate: "none", DependsOn: []int{7}}
+			issue := &tracker.Issue{Number: 11, Title: "feature", Body: contract.FormatIssueMarkdown(wu), HTMLURL: "https://github.com/octo/swarm/issues/11"}
+			if _, err := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body); err != nil {
+				t.Fatalf("plain issue fixture: %v", err)
+			}
+			fake, tr := newFakeGitHubTracker(t, issue)
+			if tc.name == "malformed ledger" {
+				store := coordination.NewGitStoreWithLayout(f.root, "origin", coordination.HiddenLayout)
+				if _, err := store.CompareAndSwap(t.Context(), issue.Number, "", []byte("{")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				prGit(t, f.root, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
+			}
+			beforeRefs := prGit(t, origin, "show-ref")
+			out, _, err := executeProjectionIssue(f, tr, "lint", jsonNumber(issue.Number), "--json")
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("lint error=%v, want %q", err, tc.wantError)
+			}
+			var result struct {
+				Status string `json:"status"`
+			}
+			// The issue subcommand fixture appends Cobra usage after the JSON error.
+			if err := json.NewDecoder(strings.NewReader(out)).Decode(&result); err != nil || result.Status != "failed" {
+				t.Fatalf("expected lint failure JSON: %v %s", err, out)
+			}
+			for _, req := range fake.requests {
+				if !strings.HasPrefix(req, "GET ") || strings.Contains(req, "/dependencies/") {
+					t.Errorf("unexpected tracker request: %s", req)
+				}
+			}
+			if fake.writes != 0 {
+				t.Fatalf("lint wrote tracker state %d times", fake.writes)
+			}
+			if afterRefs := prGit(t, origin, "show-ref"); afterRefs != beforeRefs {
+				t.Fatalf("lint changed upstream refs: before=%q after=%q", beforeRefs, afterRefs)
+			}
+		})
 	}
 }

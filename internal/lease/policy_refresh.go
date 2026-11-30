@@ -106,7 +106,7 @@ func refreshContentDigest(issue *tracker.Issue) string {
 }
 
 func refreshContentMatches(st *IssueState, issue *tracker.Issue) bool {
-	return st.PolicyRefreshIssueRevision == "" || st.PolicyRefreshIssueRevision == refreshContentDigest(issue)
+	return st.Roadmap != nil || st.PolicyRefreshIssueRevision == "" || st.PolicyRefreshIssueRevision == refreshContentDigest(issue)
 }
 
 func (m *Manager) approvalTarget(ctx context.Context, wu *contract.WorkUnit, lookup *approvalLookup) (PolicyBaseline, error) {
@@ -164,29 +164,30 @@ const (
 )
 
 type PolicyRefreshReport struct {
-	Issue              int            `json:"issue"`
-	Classification     string         `json:"classification"`
-	Action             string         `json:"action"`
-	Reason             string         `json:"reason,omitempty"`
-	IssueRevision      string         `json:"issue_revision,omitempty"`
-	LedgerRevision     string         `json:"ledger_revision,omitempty"`
-	Approved           PolicyBaseline `json:"approved"`
-	Target             PolicyBaseline `json:"target"`
-	ContentEdited      bool           `json:"issue_content_changed_since_refresh,omitempty"`
-	TaskEdited         bool           `json:"task_edited"`
-	PlanReview         string         `json:"plan_review,omitempty"`
-	ChangedPaths       []string       `json:"changed_policy_paths"`
-	ClaimID            string         `json:"claim_id,omitempty"`
-	LeaseStatus        string         `json:"lease_status,omitempty"`
-	LeaseExpiry        *time.Time     `json:"lease_expiry,omitempty"`
-	Checkpoint         string         `json:"checkpoint_disposition,omitempty"`
-	CheckpointHead     string         `json:"checkpoint_head,omitempty"`
-	CheckpointRetained bool           `json:"checkpoint_retained_upstream,omitempty"`
-	CheckpointRef      string         `json:"checkpoint_branch,omitempty"`
-	PRNumber           int            `json:"pr_number,omitempty"`
-	PRStatus           string         `json:"pr_status,omitempty"`
-	Expect             string         `json:"expect,omitempty"`
-	Result             string         `json:"result,omitempty"`
+	RoadmapDraft       *RoadmapDraftStatus `json:"roadmap_draft,omitempty"`
+	Issue              int                 `json:"issue"`
+	Classification     string              `json:"classification"`
+	Action             string              `json:"action"`
+	Reason             string              `json:"reason,omitempty"`
+	IssueRevision      string              `json:"issue_revision,omitempty"`
+	LedgerRevision     string              `json:"ledger_revision,omitempty"`
+	Approved           PolicyBaseline      `json:"approved"`
+	Target             PolicyBaseline      `json:"target"`
+	ContentEdited      bool                `json:"issue_content_changed_since_refresh,omitempty"`
+	TaskEdited         bool                `json:"task_edited"`
+	PlanReview         string              `json:"plan_review,omitempty"`
+	ChangedPaths       []string            `json:"changed_policy_paths"`
+	ClaimID            string              `json:"claim_id,omitempty"`
+	LeaseStatus        string              `json:"lease_status,omitempty"`
+	LeaseExpiry        *time.Time          `json:"lease_expiry,omitempty"`
+	Checkpoint         string              `json:"checkpoint_disposition,omitempty"`
+	CheckpointHead     string              `json:"checkpoint_head,omitempty"`
+	CheckpointRetained bool                `json:"checkpoint_retained_upstream,omitempty"`
+	CheckpointRef      string              `json:"checkpoint_branch,omitempty"`
+	PRNumber           int                 `json:"pr_number,omitempty"`
+	PRStatus           string              `json:"pr_status,omitempty"`
+	Expect             string              `json:"expect,omitempty"`
+	Result             string              `json:"result,omitempty"`
 }
 
 type refreshObservation struct {
@@ -329,7 +330,30 @@ func refreshIntent(scope string, r PolicyRefreshReport) string {
 func (m *Manager) observePolicyRefresh(ctx context.Context, issue *tracker.Issue, lookup *approvalLookup, scope string, inventory bool) *refreshObservation {
 	n := issue.Number
 	st, rev, stateErr := m.loadRefreshState(ctx, n)
-	wu, parseErr := contract.ParseInlineWorkUnit(n, issue.Title, issue.Body)
+	if stateErr == nil {
+		draft, err := m.InspectRoadmapDraft(ctx, st, issue)
+		if draft != nil || err != nil {
+			r := PolicyRefreshReport{Issue: n, IssueRevision: policyIssueRevision(issue), LedgerRevision: rev,
+				Classification: policyUnverifiable, Action: fmt.Sprintf("swarm issue status %d", n),
+				LeaseStatus: st.Lease.Status, RoadmapDraft: draft}
+			if err != nil {
+				r.Reason = err.Error()
+			} else {
+				r.Reason = draft.Reason
+				if draft.Kind == RoadmapNeedsApproval {
+					r.Action = fmt.Sprintf("swarm issue approve %d", n)
+				}
+			}
+			return &refreshObservation{issue: issue, state: st, report: r}
+		}
+	}
+	var wu *contract.WorkUnit
+	var parseErr error
+	if st != nil && (st.Roadmap != nil || st.RoadmapPending != "") {
+		wu, parseErr = m.ResolveWorkUnit(ctx, st, issue)
+	} else {
+		wu, parseErr = contract.ParseInlineWorkUnit(n, issue.Title, issue.Body)
+	}
 	if inventory && parseErr != nil && errors.Is(stateErr, coordination.ErrNotFound) {
 		return nil
 	}
@@ -363,7 +387,7 @@ func (m *Manager) observePolicyRefresh(ctx context.Context, issue *tracker.Issue
 	switch {
 	case parseErr != nil:
 		factsErr = parseErr
-	case st.ApprovedBy == "" || st.TaskDigest == "" || st.PolicyDigest == "" || st.BaseSHA == "":
+	case !roadmapApprovalCurrent(st) || st.ApprovedBy == "" || st.TaskDigest == "" || st.PolicyDigest == "" || st.BaseSHA == "":
 		factsErr = fmt.Errorf("no recorded WorkUnit approval")
 	default:
 		factsErr = m.compareRefreshPolicy(ctx, lookup, o)
@@ -446,7 +470,7 @@ func (m *Manager) compareRefreshPolicy(ctx context.Context, lookup *approvalLook
 		return err
 	}
 	r.TaskEdited = r.Approved.Task != r.Target.Task
-	r.ContentEdited = !refreshContentMatches(o.state, o.issue)
+	r.ContentEdited = o.state.PolicyRefreshIssueRevision != "" && o.state.PolicyRefreshIssueRevision != refreshContentDigest(o.issue)
 	approved, err := m.approvalPolicy(ctx, lookup, r.Approved.Base)
 	if err != nil {
 		return err
@@ -577,7 +601,7 @@ func (m *Manager) ApplyPolicyRefresh(ctx context.Context, n int, owner, expect s
 		return r, fmt.Errorf("%w: issue #%d is %s (%s); %s", ErrClaimFence, n, r.Classification, r.Reason, r.Action)
 	}
 	st := o.state
-	unchanged := r.Target.matches(st) && !r.ContentEdited
+	unchanged := r.Target.matches(st) && (st.Roadmap != nil || !r.ContentEdited)
 	retry := unchanged && st.PolicyRefreshToken == expect && strings.HasPrefix(expect, o.stable+".")
 	if expect != r.Expect && !retry {
 		return r, fmt.Errorf("%w: issue, policy target, or ledger revision changed; run a new preview", ErrClaimFence)
@@ -609,6 +633,15 @@ func (m *Manager) ApplyPolicyRefresh(ctx context.Context, n int, owner, expect s
 	retained, err := m.verifyRefreshCheckpoint(ctx, st, n)
 	if err != nil {
 		return r, err
+	}
+	if st.Roadmap != nil {
+		current, err := m.ResolveWorkUnit(ctx, st, o.issue)
+		if err != nil {
+			return r, err
+		}
+		if contract.DigestWorkUnit(current) != r.Target.Task {
+			return r, ErrClaimFence
+		}
 	}
 	final, err := m.tracker.GetIssue(ctx, n)
 	if err != nil {

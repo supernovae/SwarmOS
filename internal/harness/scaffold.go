@@ -646,6 +646,11 @@ func validateTrackerYAML(data []byte) error {
 	return nil
 }
 
+// DecodeCommittedConfig validates the bytes of a pinned configuration blob.
+func DecodeCommittedConfig(data []byte) (*contract.SwarmConfig, error) {
+	return decodeConfig(data)
+}
+
 func decodeConfig(data []byte) (*contract.SwarmConfig, error) {
 	if err := validateTrackerYAML(data); err != nil {
 		return nil, err

@@ -268,3 +268,71 @@ func TestNativeProjectionListIdentityAndCancellation(t *testing.T) {
 		t.Fatal("accepted invalid issue")
 	}
 }
+
+func TestNativeProjectionRoadmapRevision(t *testing.T) {
+	for _, conflict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("conflicting_id=%v", conflict), func(t *testing.T) {
+			oldID := int64(7007)
+			if conflict {
+				oldID = 10007
+			}
+			rows := []map[string]any{dependencyRow(oldID, 7, "octo/swarm"), dependencyRow(9007, 7, "other/repo"), dependencyRow(7008, 8, "octo/swarm")}
+			deleted, added := 0, 0
+			tr := newHTTPGitHubTracker(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/repos/octo/swarm/issues/7":
+					writeJSON(t, w, dependencyRow(7007, 7, "octo/swarm"))
+				case r.URL.Path == "/repos/octo/swarm/issues/9":
+					writeJSON(t, w, dependencyRow(7009, 9, "octo/swarm"))
+				case strings.HasSuffix(r.URL.Path, "/dependencies/blocked_by") && r.Method == "GET":
+					writeJSON(t, w, rows)
+				case strings.HasSuffix(r.URL.Path, "/dependencies/blocked_by") && r.Method == "POST":
+					added++
+					var body map[string]int64
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["issue_id"] != 7009 {
+						t.Errorf("addition must use database ID: %v %v", body, err)
+					}
+					row := dependencyRow(7009, 9, "octo/swarm")
+					rows = append(rows, row)
+					writeJSON(t, w, row)
+				case strings.HasSuffix(r.URL.Path, "/dependencies/blocked_by/7007") && r.Method == "DELETE":
+					deleted++
+					rows = rows[1:]
+					// The remote accepted the DELETE despite the observed failure.
+					http.Error(w, "lost response", http.StatusInternalServerError)
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			if err := tr.LinkBlockedBy(t.Context(), 11, 9); err != nil {
+				t.Fatal(err)
+			}
+			err := tr.RemoveRoadmapDependency(t.Context(), 11, 7)
+			if conflict {
+				if err == nil || deleted != 0 {
+					t.Fatalf("conflicting identity was deleted: %d %v", deleted, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tr.RemoveRoadmapDependency(t.Context(), 11, 7); err != nil {
+				t.Fatal(err)
+			}
+			refs, err := tr.ListBlockedBy(t.Context(), 11)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var observed []string
+			for _, ref := range refs {
+				observed = append(observed, ref.String())
+			}
+			want := []string{"other/repo#7", "octo/swarm#8", "octo/swarm#9"}
+			if !reflect.DeepEqual(observed, want) || deleted != 1 || added != 1 {
+				t.Fatalf("edges %v, deletes %d, additions %d", observed, deleted, added)
+			}
+		})
+	}
+}

@@ -326,6 +326,12 @@ func clearAttemptDiagnostic(st *IssueState, kind contract.ArtifactType) {
 }
 
 type IssueState struct {
+	Roadmap            *RoadmapBinding            `json:"roadmap,omitempty"`
+	RoadmapPending     string                     `json:"roadmap_pending,omitempty"`
+	RoadmapApproved    string                     `json:"roadmap_approved,omitempty"`
+	RoadmapPublication *RoadmapPublication        `json:"roadmap_publication,omitempty"`
+	RoadmapCreations   map[string]RoadmapCreation `json:"roadmap_creations,omitempty"`
+
 	AttemptDiagnostics map[string]AttemptDiagnostic `json:"attempt_diagnostics,omitempty"`
 	gapAcknowledgment  *GapAcknowledgment
 
@@ -835,7 +841,7 @@ func (m *Manager) projectWithIssue(ctx context.Context, n int, st *IssueState, i
 		issue, _ = m.tracker.GetIssue(ctx, n)
 	}
 	if issue != nil {
-		wu, _ = contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+		wu, _ = m.ResolveWorkUnit(ctx, st, issue)
 	}
 	body := RenderStateProjection(wu, st, m.LedgerLayout())
 	commentID := st.ProjectionCommentID
@@ -1134,15 +1140,22 @@ func (m *Manager) ApproveTask(ctx context.Context, n int, owner string) (*IssueS
 	if issue.IsParent() {
 		return nil, fmt.Errorf("issue #%d is a parent issue (Epic or swarm:parent) and cannot be approved as an executable WorkUnit", n)
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+	old, rev, stateErr := m.load(ctx, n)
+	if stateErr != nil && !errors.Is(stateErr, coordination.ErrNotFound) {
+		return nil, stateErr
+	}
+	wu, err := m.ResolveWorkUnit(ctx, old, issue)
 	if err != nil {
+		return nil, err
+	}
+	if err := m.checkRoadmapPublicationAdmission(ctx, old, issue, wu); err != nil {
 		return nil, err
 	}
 	target, err := m.approvalTarget(ctx, wu, newApprovalLookup(false))
 	if err != nil {
 		return nil, err
 	}
-	if old, rev, err := m.load(ctx, n); err == nil {
+	if old != nil {
 		if err := m.DecompositionAdmission(ctx, old); err != nil {
 			return nil, err
 		}
@@ -1155,6 +1168,10 @@ func (m *Manager) ApproveTask(ctx context.Context, n int, owner string) (*IssueS
 			}
 		}
 		m.updateTaskApproval(ctx, old, wu, target, owner, false)
+		if old.Roadmap != nil {
+			old.RoadmapApproved = policyDigest(old.Roadmap)
+			old.PolicyRefreshIssueRevision = refreshContentDigest(issue)
+		}
 		if _, err = m.saveWithIssue(ctx, n, rev, old, issue); err != nil {
 			return nil, err
 		}
@@ -1162,8 +1179,6 @@ func (m *Manager) ApproveTask(ctx context.Context, n int, owner string) (*IssueS
 			return nil, err
 		}
 		return old, nil
-	} else if !errors.Is(err, coordination.ErrNotFound) {
-		return nil, err
 	}
 	st := &IssueState{Lease: contract.Lease{Version: 1, IssueNumber: n, Status: "draft"}, TaskDigest: target.Task, PolicyDigest: target.Policy, PolicyTreeDigest: target.Tree, BaseSHA: target.Base, BaseBranch: target.Branch, EffectiveGate: target.Gate, ApprovedBy: owner, ApprovedAt: m.nowFn()}
 	if err = m.saveInitialApproval(ctx, n, issue, st); err != nil {
@@ -1330,15 +1345,22 @@ func (m *Manager) acquire(ctx context.Context, n, prNumber int, owner, agent, ph
 	if issue.IsParent() {
 		return nil, fmt.Errorf("issue #%d is a parent issue (Epic or swarm:parent) and cannot be claimed for execution", n)
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+	st, rev, stateErr := m.load(ctx, n)
+	if stateErr != nil && !errors.Is(stateErr, coordination.ErrNotFound) {
+		return nil, stateErr
+	}
+	wu, err := m.ResolveWorkUnit(ctx, st, issue)
 	if err != nil {
 		return nil, err
 	}
-	st, rev, stateErr := m.load(ctx, n)
+
 	if stateErr == nil {
 		if err := m.DecompositionAdmission(ctx, st); err != nil {
 			return nil, err
 		}
+	}
+	if err := m.checkRoadmapPublicationAdmission(ctx, st, issue, wu); err != nil {
+		return nil, err
 	}
 	if err = m.VerifyDependencies(ctx, wu); err != nil {
 		return nil, err
@@ -1542,20 +1564,6 @@ func (m *Manager) AcquireFork(ctx context.Context, issue int, owner, agent, phas
 	if iss.IsParent() {
 		return nil, fmt.Errorf("issue #%d is a parent issue (Epic or swarm:parent) and cannot be claimed for execution", issue)
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(issue, iss.Title, iss.Body)
-	if err != nil {
-		return nil, err
-	}
-	if current, _, readErr := m.loadReadOnly(ctx, issue); readErr == nil {
-		if err := m.DecompositionAdmission(ctx, current); err != nil {
-			return nil, err
-		}
-	} else if !errors.Is(readErr, coordination.ErrNotFound) {
-		return nil, readErr
-	}
-	if err = m.VerifyDependencies(ctx, wu); err != nil {
-		return nil, err
-	}
 	for attempt := range 4 {
 		st, rev, err := m.load(ctx, issue)
 		if err != nil {
@@ -1564,10 +1572,20 @@ func (m *Manager) AcquireFork(ctx context.Context, issue int, owner, agent, phas
 			}
 			return nil, &TaskApprovalError{IssueNumber: issue, Err: fmt.Errorf("%w: approve task first", ErrApprovalRequired)}
 		}
-		st.AttemptDiagnostics = nil
+		wu, err := m.ResolveWorkUnit(ctx, st, iss)
+		if err != nil {
+			return nil, err
+		}
 		if err := m.DecompositionAdmission(ctx, st); err != nil {
 			return nil, err
 		}
+		if err := m.checkRoadmapPublicationAdmission(ctx, st, iss, wu); err != nil {
+			return nil, err
+		}
+		if err := m.VerifyDependencies(ctx, wu); err != nil {
+			return nil, err
+		}
+		st.AttemptDiagnostics = nil
 		if st.PRRevision != nil {
 			return nil, fmt.Errorf("issue #%d has a pending PR revision; use swarm pr work %d", issue, st.PRRevision.Number)
 		}
@@ -1714,7 +1732,7 @@ func (m *Manager) approvedIssue(ctx context.Context, n int, st *IssueState) (*tr
 	if err = verifyTrust(cfg.Security, issue); err != nil {
 		return nil, err
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+	wu, err := m.ResolveWorkUnit(ctx, st, issue)
 	if err != nil {
 		return nil, err
 	}
@@ -2167,7 +2185,7 @@ func (m *Manager) RecordSubmission(ctx context.Context, n int, owner string, num
 		if err != nil {
 			return err
 		}
-		wu, err := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+		wu, err := m.ResolveWorkUnit(ctx, st, issue)
 		if err != nil {
 			return err
 		}
@@ -2986,11 +3004,11 @@ func ReviewBindings(st *IssueState) map[string]string {
 // TaskApprovalCurrent reports whether state still approves exactly this
 // WorkUnit revision under the policy approved at its base commit.
 func TaskApprovalCurrent(st *IssueState, wu *contract.WorkUnit, cfg *contract.SwarmConfig) bool {
-	return st != nil && st.TaskDigest == contract.DigestWorkUnit(wu) && st.PolicyDigest == contract.DigestApprovedBranchPolicy(st.BaseSHA, cfg, st.BaseBranch)
+	return roadmapApprovalCurrent(st) && st.TaskDigest == contract.DigestWorkUnit(wu) && st.PolicyDigest == contract.DigestApprovedBranchPolicy(st.BaseSHA, cfg, st.BaseBranch)
 }
 
 func VerifyApproval(st *IssueState, wu *contract.WorkUnit) error {
-	if st == nil || wu == nil {
+	if !roadmapApprovalCurrent(st) || wu == nil {
 		return ErrApprovalRequired
 	}
 	if st.TaskDigest != contract.DigestWorkUnit(wu) {
@@ -3417,7 +3435,7 @@ func (m *Manager) saveInitialApproval(ctx context.Context, n int, snapshot *trac
 			scope, scopeErr := m.resumeScope(ctx, fs, st, branch)
 			eligible := r != nil && r.Status == "created" && issue != nil && scopeErr == nil
 			if eligible {
-				wu, err := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+				wu, err := m.ResolveWorkUnit(ctx, st, issue)
 				if err != nil {
 					return err
 				}
@@ -3586,7 +3604,7 @@ func (m *Manager) ProvisionIssueWorkspace(ctx context.Context, captured *IssueSt
 			if issue == nil {
 				return ErrApprovalRequired
 			}
-			wu, err := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+			wu, err := m.ResolveWorkUnit(ctx, &st, issue)
 			if err != nil {
 				return err
 			}
@@ -3753,7 +3771,7 @@ func (m *Manager) PrepareUpstreamPlanReview(ctx context.Context, n int) (*Upstre
 		if err != nil {
 			return nil, err
 		}
-		wu, err := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+		wu, err := m.ResolveWorkUnit(ctx, st, issue)
 		if err != nil {
 			return nil, err
 		}

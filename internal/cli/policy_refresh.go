@@ -174,6 +174,10 @@ func writePolicyRefresh(out io.Writer, row policyRefreshOutput) {
 	if row.LedgerRevision != "" {
 		fmt.Fprintf(out, "  Ledger revision: %s\n", row.LedgerRevision)
 	}
+	if row.RoadmapDraft != nil && row.RoadmapDraft.Binding != nil {
+		b := row.RoadmapDraft.Binding
+		fmt.Fprintf(out, "  Roadmap %s @ %s, parent #%d, WorkUnit %s\n", b.Path, b.Commit, b.Parent, b.Digest)
+	}
 	if row.Target.Base != "" {
 		a, b := row.Approved, row.Target
 		fmt.Fprintf(out, "  Task: %s -> %s (edited: %t)\n", a.Task, b.Task, row.TaskEdited)

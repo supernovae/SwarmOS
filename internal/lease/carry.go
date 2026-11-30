@@ -140,7 +140,7 @@ func clearHeadEvidence(st *IssueState) {
 func (m *Manager) rebaseEvidence(ctx context.Context, st *IssueState, n int) {
 	issue, err := m.tracker.GetIssue(ctx, n)
 	if err == nil {
-		wu, parseErr := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+		wu, parseErr := m.ResolveWorkUnit(ctx, st, issue)
 		if parseErr == nil && st.PolicyTreeDigest != "" && VerifyApproval(st, wu) == nil {
 			if st.EffectiveGate == contract.GateNone {
 				clearHeadEvidence(st)

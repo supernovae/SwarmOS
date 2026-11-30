@@ -51,12 +51,12 @@ func approvedLeasePolicyContext(ctx context.Context, root, upstreamRemote, baseS
 }
 
 // loadWorkUnit reads an issue and parses its current WorkUnit contract.
-func loadWorkUnit(ctx context.Context, tr tracker.Tracker, issue int) (*tracker.Issue, *contract.WorkUnit, error) {
+func loadWorkUnit(ctx context.Context, tr tracker.Tracker, issue int, root string, state *lease.IssueState) (*tracker.Issue, *contract.WorkUnit, error) {
 	iss, err := tr.GetIssue(ctx, issue)
 	if err != nil {
 		return nil, nil, err
 	}
-	unit, err := contract.ParseWorkUnitFromIssue(iss.Number, iss.Title, iss.Body)
+	unit, err := lease.ResolveLedgerWorkUnit(ctx, root, state, iss)
 	if err != nil {
 		return nil, nil, err
 	}

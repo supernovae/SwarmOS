@@ -127,3 +127,22 @@ func (s checkpointScope) description() string {
 	}
 	return text + "\n" + lease.DescriptionSlot(paths.String())
 }
+
+// composeIssueDescription gives required evidence and preserved prose priority
+// over the checkpoint advisory at both stages of draft publication.
+func composeIssueDescription(body, section, note, stateRef string, issue int, scope *checkpointScope) (string, error) {
+	note = lease.DescriptionText(note)
+	if scope != nil {
+		composed, err := lease.ComposePRDescription(body, "issue-description", section+scope.description()+note, stateRef, issue)
+		if err == nil {
+			return composed, nil
+		}
+		if len(scope.OutsidePaths) > 0 {
+			composed, err = lease.ComposePRDescription(body, "issue-description", section+"\n"+scope.summary(quoteMarkdownPath)+note, stateRef, issue)
+			if err == nil {
+				return composed, nil
+			}
+		}
+	}
+	return lease.ComposePRDescription(body, "issue-description", section+note, stateRef, issue)
+}

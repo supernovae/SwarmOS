@@ -485,3 +485,51 @@ func TestCheckpointScopeDescriptionCompaction(t *testing.T) {
 		t.Fatalf("compaction failed: %v, body length %d", err, len(body))
 	}
 }
+
+func TestCheckpointScopeNearDescriptionLimit(t *testing.T) {
+	const (
+		section = "Required review evidence\n"
+		ref     = "refs/heads/swarm-state/issue-1"
+	)
+	scope := checkpointScope{
+		BaseSHA: strings.Repeat("a", 40), HeadSHA: strings.Repeat("b", 40),
+		Status: scopeExpanded, OutsidePaths: []string{"outside.txt"},
+	}
+	for _, note := range []string{"", "Merge inspection found conflicts. Run swarm pr rebase 1 --resolve.\n"} {
+		required := section + lease.DescriptionText(note)
+		empty, err := lease.ComposePRDescription("", "issue-description", required, ref, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			room int
+		}{
+			{"summary only", len("\n" + scope.summary(quoteMarkdownPath))},
+			{"no room for advisory", 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				outside := strings.Repeat("x", lease.PRDescriptionLimit-len(empty)-tc.room-2)
+				existing, err := lease.ComposePRDescription(outside, "issue-description", required, ref, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := composeIssueDescription(existing, section, note, ref, 1, &scope)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := existing
+				if tc.room > 1 {
+					want, err = lease.ComposePRDescription(existing, "issue-description",
+						section+"\n"+scope.summary(quoteMarkdownPath)+lease.DescriptionText(note), ref, 1)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if body != want {
+					t.Fatalf("description changed unexpectedly: got %d bytes, want %d", len(body), len(want))
+				}
+			})
+		}
+	}
+}

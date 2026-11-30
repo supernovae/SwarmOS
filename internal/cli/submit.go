@@ -322,6 +322,7 @@ swarm issue review-plan approves the implementation plan, not the finished PR.`,
 			prTitle := fmt.Sprintf("%s (#%d)", iss.Title, issue)
 			stateRef := manager.LedgerLayout().StateRef(issue)
 			prSection := draftPRSectionWithContext(unit, state, stateRef, lease.PublicProjectionContext(tr), manager.UpstreamRemote())
+			var checkpointReview *checkpointScope
 			if !rootOpts.Fork && !manager.HasWorkerGateway() && state.ForkRepo == "" {
 				scope := unavailableCheckpointScope(state.BaseSHA, state.HeadSHA, "recorded checkpoint or approval differs from validation")
 				if state.HeadSHA == head && report.HeadSHA == head && state.BaseSHA == report.BaseSHA &&
@@ -332,7 +333,7 @@ swarm issue review-plan approves the implementation plan, not the finished PR.`,
 					state.ApprovedAt.Equal(validatedApproval.ApprovedAt) {
 					scope = compareCheckpointScope(ctx, root, state.BaseSHA, head, unit.ExpectedWrites)
 				}
-				prSection += scope.description()
+				checkpointReview = &scope
 			}
 			retryCommand := strings.Split(submissionRecoveryCommand(0, rootOpts), " pr rebase ")[0] + fmt.Sprintf(" issue submit %d", issue)
 			prHead := branch
@@ -356,7 +357,7 @@ swarm issue review-plan approves the implementation plan, not the finished PR.`,
 			if pr != nil {
 				number = pr.Number
 			}
-			prBody, err := lease.ComposePRDescription(outside, "issue-description", prSection+lease.DescriptionText(freshness.conflictNote(number, issue, rootOpts)), stateRef, issue)
+			prBody, err := composeIssueDescription(outside, prSection, freshness.conflictNote(number, issue, rootOpts), stateRef, issue, checkpointReview)
 			if err != nil {
 				return err
 			}
@@ -376,7 +377,7 @@ swarm issue review-plan approves the implementation plan, not the finished PR.`,
 			}
 			if note := freshness.conflictNote(pr.Number, issue, rootOpts); note != "" {
 				fmt.Fprint(advisoryOut, note)
-				prBody, err = lease.ComposePRDescription(prBody, "issue-description", prSection+lease.DescriptionText(note), stateRef, issue)
+				prBody, err = composeIssueDescription(prBody, prSection, note, stateRef, issue, checkpointReview)
 				if err != nil {
 					return err
 				}

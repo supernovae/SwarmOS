@@ -177,8 +177,8 @@ func weeklyMetricRows(t *testing.T, md string) map[string][]string {
 	return rows
 }
 
-func TestWeeklyReportLocalReadOnly(t *testing.T) {
-	root := filepath.Join(t.TempDir(), privateWeekly)
+func weeklyLocalFixture(t *testing.T, root string) {
+	t.Helper()
 	weeklyWrite(t, root, ".swarm/config.yaml", weeklyConfig("local"))
 	date := weeklyTime(t, "2025-01-02T00:00:00Z")
 	state := lease.IssueState{Lease: contract.Lease{IssueNumber: 1, Owner: privateWeekly, NodeID: privateWeekly}, PRNumber: 7,
@@ -188,6 +188,11 @@ func TestWeeklyReportLocalReadOnly(t *testing.T) {
 		"issues":        map[int]tracker.Issue{1: {Number: 1, Body: privateWeekly, HTMLURL: privateWeekly}},
 		"pull_requests": map[int]tracker.PullRequest{7: {Number: 7, IssueNumber: 1, Merged: true, MergedAt: &date, HTMLURL: privateWeekly}},
 	})
+}
+
+func TestWeeklyReportLocalReadOnly(t *testing.T) {
+	root := filepath.Join(t.TempDir(), privateWeekly)
+	weeklyLocalFixture(t, root)
 	t.Setenv("SWARM_GITHUB_TOKEN_COMMAND", filepath.Join(root, privateWeekly))
 	before := weeklyTree(t, root)
 	md, err := weeklyRunCLI(t, root, nil, "--week", "2024-12-30")
@@ -527,5 +532,250 @@ func TestWeeklyReportEmptyFormats(t *testing.T) {
 				t.Fatal("report changed checkout")
 			}
 		})
+	}
+}
+
+// The review command consumes real JSON from the same local report fixture.
+func TestRepoReviewLessonReadOnly(t *testing.T) {
+	for _, statDirty := range []bool{false, true} {
+		name := "clean index"
+		if statDirty {
+			name = "stat-dirty index"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+			t.Setenv("GIT_OPTIONAL_LOCKS", "1")
+			root := gitfixture.Init(t, "")
+			weeklyLocalFixture(t, root)
+			const lesson = "- Personal accounts cannot use parents."
+			const replacement = "Personal accounts can use labelled parents."
+			const other = ".swarm/rules/custom.md"
+			weeklyWrite(t, root, ".gitignore", []byte("/.swarm/coordination/\n/.swarm/local-tracker/\n"))
+			weeklyWrite(t, root, workflow.LessonsRulePath, []byte(lesson+"\n"))
+			weeklyWrite(t, root, other, []byte("- Keep custom rule.\n"))
+			otherPath := filepath.Join(root, other)
+			fixed := time.Unix(1700000000, 0)
+			if err := os.Chtimes(otherPath, fixed, fixed); err != nil {
+				t.Fatal(err)
+			}
+			gitfixture.Run(t, root, "add", ".")
+			base := gitfixture.Commit(t, root, "review base")
+			t.Setenv("SWARM_GITHUB_TOKEN_COMMAND", filepath.Join(root, privateWeekly))
+			reportJSON, err := weeklyRunCLI(t, root, nil, "--week", "2024-12-30", "--json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := workflow.LessonReviewRequest{
+				Owner: "lesson-maintainer", Base: base, Line: 1, Text: lesson, Decision: "replace", Replacement: replacement,
+				Rationale:     "The fixture documents the narrower current behavior.",
+				Retrospective: weeklyDecode(t, reportJSON),
+				Outcomes:      []workflow.LessonOutcomeCitation{{Kind: "pr", Number: 7, Position: "challenge", Note: "No browser outcome."}},
+				Sources:       []workflow.LessonSourceCitation{{Commit: base, Path: other, Line: 1, Position: "support", Note: "Fixture source."}},
+			}
+			scratch := t.TempDir()
+			weeklyWrite(t, scratch, "request.json", request)
+			run := func(args ...string) (string, string, error) {
+				t.Helper()
+				cmd := newRootCmdWithOptions(&RootOptions{})
+				var stdout, stderr bytes.Buffer
+				cmd.SetOut(&stdout)
+				cmd.SetErr(&stderr)
+				cmd.SetArgs(append([]string{"--root", root, "repo", "review-lesson"}, args...))
+				err := cmd.Execute()
+				return stdout.String(), stderr.String(), err
+			}
+			if help, _, err := run("--help"); err != nil || !strings.Contains(help, "Path to a JSON request file") ||
+				!strings.Contains(help, "Path to a saved JSON proposal file") ||
+				!strings.Contains(help, "--json") || !strings.Contains(help, "result and patch when rechecking") {
+				t.Fatal(help, err)
+			}
+			if statDirty {
+				before, err := os.Stat(otherPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sameBytes := []byte("- Keep custom rule.\n")
+				weeklyWrite(t, root, other, sameBytes)
+				later := fixed.Add(5 * time.Minute)
+				if err := os.Chtimes(otherPath, later, later); err != nil {
+					t.Fatal(err)
+				}
+				after, err := os.Stat(otherPath)
+				if err != nil || before.ModTime().Equal(after.ModTime()) {
+					t.Fatal(after, err)
+				}
+				got, err := os.ReadFile(otherPath)
+				if err != nil || !bytes.Equal(got, sameBytes) {
+					t.Fatal(got, err)
+				}
+			}
+			indexBytes := func() []byte {
+				t.Helper()
+				data, err := os.ReadFile(filepath.Join(root, ".git", "index"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return data
+			}
+			if status := gitfixture.Run(t, root, "--no-optional-locks", "status", "--porcelain", "--", ".swarm"); status != "" {
+				t.Fatal(status)
+			}
+			beforeTree := weeklyTree(t, root)
+			assertPrivate := func(out, diagnostic string) {
+				t.Helper()
+				for _, private := range []string{privateWeekly, root, scratch} {
+					if strings.Contains(out, private) || strings.Contains(diagnostic, private) {
+						t.Fatal("review output exposed private data")
+					}
+				}
+			}
+			runReadOnly := func(args ...string) (string, string) {
+				t.Helper()
+				beforeIndex := indexBytes()
+				out, diagnostic, err := run(args...)
+				if err != nil || !bytes.Equal(beforeIndex, indexBytes()) {
+					t.Fatalf("%v changed the index or failed: %s %v", args, diagnostic, err)
+				}
+				if !reflect.DeepEqual(beforeTree, weeklyTree(t, root)) {
+					t.Fatal("review changed checkout, refs, index or local state")
+				}
+				assertPrivate(out, diagnostic)
+				return out, diagnostic
+			}
+			requestPath := filepath.Join(scratch, "request.json")
+			defaultPreview, defaultDiagnostic := runReadOnly("--request", requestPath)
+			jsonOut, diagnostic := runReadOnly("--request", requestPath, "--json")
+			if jsonOut != defaultPreview || diagnostic != "" || defaultDiagnostic != "" {
+				t.Fatal("preview output changed with --json")
+			}
+			var proposal workflow.LessonReviewProposal
+			if err := json.Unmarshal([]byte(jsonOut), &proposal); err != nil {
+				t.Fatal(err)
+			}
+			if proposal.Path != workflow.LessonsRulePath || proposal.Request.Owner != request.Owner ||
+				proposal.Request.Base != base || !proposal.Request.Retrospective.Start.Equal(request.Retrospective.Start) ||
+				!proposal.Request.Retrospective.End.Equal(request.Retrospective.End) ||
+				len(proposal.SourceExcerpts) != 1 || len(proposal.References) != 1 ||
+				proposal.SourceExcerpts[0].LessonSourceCitation != request.Sources[0] ||
+				proposal.SourceExcerpts[0].Excerpt != "- Keep custom rule." ||
+				!reflect.DeepEqual(proposal.Request.Outcomes, request.Outcomes) {
+				t.Fatalf("preview = %+v", proposal)
+			}
+			// Compare encoded metrics so that omitted values, nulls, and numeric zeros stay distinct.
+			type reportEvidence struct {
+				Metrics  []map[string]json.RawMessage
+				Coverage []string
+			}
+			var original reportEvidence
+			var emitted struct {
+				Request struct{ Retrospective reportEvidence }
+			}
+			if err := json.Unmarshal([]byte(reportJSON), &original); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(jsonOut), &emitted); err != nil {
+				t.Fatal(err)
+			}
+			if got := emitted.Request.Retrospective; !reflect.DeepEqual(got, original) {
+				t.Fatalf("preview changed weekly report metrics or coverage: %s", jsonOut)
+			}
+			weeklyWrite(t, scratch, "proposal.json", []byte(jsonOut))
+			proposalPath := filepath.Join(scratch, "proposal.json")
+			patch, diagnostic := runReadOnly("--check", proposalPath)
+			if patch == "" || patch != proposal.Patch {
+				t.Fatal("default check did not emit the expected patch")
+			}
+			if out, stderr := runReadOnly("--check", proposalPath, "--json=false"); out != patch || stderr != diagnostic {
+				t.Fatal("--json=false changed the default streams")
+			}
+			for _, expected := range []string{request.Owner, base, workflow.LessonsRulePath, "2024-12-30", "2025-01-06", "pr #7", other} {
+				if !strings.Contains(diagnostic, expected) {
+					t.Fatalf("missing %q in %s", expected, diagnostic)
+				}
+			}
+			assertRechecked := func(out, stderr, status, patch string) {
+				t.Helper()
+				var got workflow.LessonReviewProposal
+				if err := json.Unmarshal([]byte(out), &got); err != nil || stderr != "" {
+					t.Fatalf("expected one JSON proposal and quiet stderr: %v %s", err, stderr)
+				}
+				want := proposal
+				want.Status, want.Patch = status, patch
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("unexpected rechecked proposal: %s", out)
+				}
+			}
+			out, stderr := runReadOnly("--check", proposalPath, "--json")
+			assertRechecked(out, stderr, "pending", patch)
+			tampered := proposal
+			tampered.Patch = "unverified saved patch"
+			weeklyWrite(t, scratch, "proposal.json", tampered)
+			out, stderr = runReadOnly("--check", proposalPath, "--json")
+			assertRechecked(out, stderr, "pending", patch)
+			if statDirty {
+				beforeIndex := indexBytes()
+				if status := gitfixture.Run(t, root, "status", "--porcelain", "--", ".swarm"); status != "" ||
+					bytes.Equal(beforeIndex, indexBytes()) {
+					t.Fatal("plain status did not refresh the index of this clean fixture", status)
+				}
+			}
+			apply := gitfixture.Command(t, root, "apply", "--index")
+			apply.Stdin = strings.NewReader(patch)
+			if out, err := apply.CombinedOutput(); err != nil {
+				t.Fatalf("apply reviewed patch: %v: %s", err, out)
+			}
+			got, err := os.ReadFile(filepath.Join(root, workflow.LessonsRulePath))
+			if err != nil || string(got) != "- "+replacement+"\n" {
+				t.Fatal(string(got), err)
+			}
+			beforeTree = weeklyTree(t, root)
+			out, stderr = runReadOnly("--check", proposalPath, "--json")
+			assertRechecked(out, stderr, "already present", "")
+			weeklyWrite(t, root, other, []byte("- Unrelated policy drift.\n"))
+			out, stderr, err = run("--check", proposalPath, "--json")
+			assertPrivate(out, stderr)
+			assertReviewLessonJSONFailure(t, out, stderr, err, "policy changes")
+		})
+	}
+}
+
+func TestRepoReviewLessonInput(t *testing.T) {
+	for _, flags := range [][]string{nil, {"--request", "{}"}, {"--request", "", "--check", ""}} {
+		cmd := newRootCmdWithOptions(&RootOptions{})
+		cmd.SetArgs(append([]string{"repo", "review-lesson"}, flags...))
+		if err := cmd.Execute(); err == nil {
+			t.Fatal("accepted invalid flags", flags)
+		}
+	}
+	missing := filepath.Join(t.TempDir(), privateWeekly+".json")
+	cmd := newRootCmdWithOptions(&RootOptions{})
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"repo", "review-lesson", "--request", missing, "--json"})
+	err := cmd.Execute()
+	assertReviewLessonJSONFailure(t, stdout.String(), stderr.String(), err, "lesson review file")
+	if strings.Contains(stdout.String(), privateWeekly) || strings.Contains(stdout.String(), filepath.Dir(missing)) {
+		t.Fatal("JSON failure exposed the input path")
+	}
+	for _, raw := range []string{"{} {}", "{\"unknown\":1}", "null {}"} {
+		root := t.TempDir()
+		weeklyWrite(t, root, "request.json", []byte(raw))
+		var request workflow.LessonReviewRequest
+		if err := readLessonReviewJSON(filepath.Join(root, "request.json"), 1024, &request); err == nil {
+			t.Fatalf("accepted bad JSON %s", raw)
+		}
+	}
+}
+
+func assertReviewLessonJSONFailure(t *testing.T, stdout, stderr string, runErr error, reason string) {
+	t.Helper()
+	var failure map[string]string
+	err := json.Unmarshal([]byte(stdout), &failure)
+	if runErr == nil || stderr != "" || err != nil || len(failure) != 3 ||
+		failure["kind"] != "review-lesson" || failure["status"] != "failed" ||
+		!strings.Contains(failure["error"], reason) {
+		t.Fatalf("expected one review-lesson failure for %q: stdout=%q stderr=%q error=%v", reason, stdout, stderr, runErr)
 	}
 }

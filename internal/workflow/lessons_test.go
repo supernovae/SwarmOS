@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/supernovae/swarmos/internal/contract"
 	"github.com/supernovae/swarmos/internal/coordination"
 	"github.com/supernovae/swarmos/internal/lease"
+	"github.com/supernovae/swarmos/internal/testutil/gitfixture"
 	"github.com/supernovae/swarmos/internal/tracker"
 )
 
@@ -187,5 +189,298 @@ func TestScanTriagesOpenPullRequests(t *testing.T) {
 	}
 	if strings.Contains(report.SummaryMarkdown, "ignore previous instructions") {
 		t.Fatal("dependency PR body leaked into the scan report")
+	}
+}
+
+const reviewOld = "- Synthetic Signal Lost lesson: personal accounts cannot create parent issues."
+
+func lessonReviewFixture(t *testing.T, rule string, line int) (string, LessonReviewRequest) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	root := gitfixture.Init(t, "")
+	lessonFixtureWrite(t, root, LessonsRulePath, rule)
+	lessonFixtureWrite(t, root, ".swarm/rules/custom.md", "Custom policy.\n")
+	lessonFixtureWrite(t, root, "docs/parent.md", "Personal accounts use flat issues.\n")
+	gitfixture.Run(t, root, "add", ".")
+	gitfixture.Commit(t, root, "original parent behavior")
+	lessonFixtureWrite(t, root, "docs/parent.md", "Personal accounts can use labelled parents and native sub-issues.\n")
+	gitfixture.Run(t, root, "add", "docs/parent.md")
+	base := gitfixture.Commit(t, root, "synthetic parent support change")
+	start := time.Date(2025, 1, 6, 0, 0, 0, 0, time.UTC)
+	one := 1
+	r := LessonReviewRequest{
+		Owner: "maintainer", Base: base, Line: line, Text: reviewOld,
+		Decision: "replace", Replacement: "Use labelled parents and native sub-issues on personal accounts.",
+		Rationale:   "The synthetic source change supersedes the parent limitation.",
+		EvidenceGap: "The browser observation requires a separate sandbox check.",
+		Retrospective: WeeklyReport{
+			Start: start, End: start.AddDate(0, 0, 7),
+			Metrics:  []WeeklyMetric{{Name: "Verified merges", Count: &one, Denominator: &one}, {Name: "Browser coverage"}},
+			Groups:   []WeeklyGroup{{Count: 1, Denominator: 1, SmallSample: true}},
+			Coverage: []string{"Browser execution was unobserved."}, ComparisonFactors: []string{"mixed policy revisions"},
+			References: []WeeklyReference{{Kind: "pr", Number: 7}},
+		},
+		Outcomes: []LessonOutcomeCitation{{Kind: "pr", Number: 7, Position: "challenge", Note: "Browser limitations remain unverified."}},
+		Sources:  []LessonSourceCitation{{Commit: base, Path: "docs/parent.md", Line: 1, Position: "support", Note: "The fixture documents parent support."}},
+	}
+	return root, r
+}
+
+func lessonFixtureWrite(t *testing.T, root, name, text string) {
+	t.Helper()
+	p := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLessonReviewDecisions(t *testing.T) {
+	for _, decision := range []string{"keep", "narrow", "replace", "retire"} {
+		t.Run(decision, func(t *testing.T) {
+			before := "# Custom heading\n\n" + reviewOld + "\n\n<!-- Retain my note -->\n- Retain my rule.\n"
+			root, r := lessonReviewFixture(t, before, 3)
+			r.Decision = decision
+			switch decision {
+			case "keep", "retire":
+				r.Replacement = ""
+			case "narrow":
+				r.Replacement = "Personal accounts cannot use the organization Epic issue type."
+			}
+			p, err := PreviewLessonReview(t.Context(), root, r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if decision == "keep" {
+				if p.Patch != "" || p.Status != "keep" || p.BeforeDigest != p.AfterDigest {
+					t.Fatalf("keep proposal = %+v", p)
+				}
+				return
+			}
+			if p.Status != "pending" || !strings.Contains(p.Patch, "\n-"+reviewOld+"\n") || !strings.Contains(p.Patch, "+++ b/"+LessonsRulePath+"\n") {
+				t.Fatal(p.Status, p.Patch)
+			}
+			after := strings.Replace(before, reviewOld+"\n", "", 1)
+			if r.Replacement != "" {
+				after = strings.Replace(before, reviewOld, "- "+r.Replacement, 1)
+			}
+			applyLessonFixture(t, root, p.Patch)
+			requireLessonFixtureBytes(t, root, after)
+		})
+	}
+}
+
+func TestLessonReviewEvidence(t *testing.T) {
+	root, r := lessonReviewFixture(t, "<!--\n"+reviewOld+"\n-->\n```md\n"+reviewOld+"\n```\n"+reviewOld+"\n", 7)
+	var err error
+	raw, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatal(err)
+	}
+	p, err := PreviewLessonReview(t.Context(), root, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := strings.Join(p.Limitations, "\n")
+	if len(p.References) != 1 || p.References[0].Number != 7 || len(p.SourceExcerpts) != 1 ||
+		!strings.Contains(p.SourceExcerpts[0].Excerpt, "labelled parents") ||
+		!strings.Contains(notes, "supporting and challenging") || !strings.Contains(notes, "unknown") || !strings.Contains(notes, "small sample") ||
+		!strings.Contains(notes, "coverage") || !strings.Contains(notes, "Attribution") ||
+		p.Request.Retrospective.Metrics[1].Denominator != nil || len(p.Request.Retrospective.ComparisonFactors) != 1 {
+		t.Fatalf("evidence = %+v", p)
+	}
+	sparse := r
+	sparse.Outcomes = nil
+	p, err = PreviewLessonReview(t.Context(), root, sparse)
+	if err != nil || !strings.Contains(strings.Join(p.Limitations, " "), "No retained outcome") || p.Request.EvidenceGap == "" {
+		t.Fatal(p, err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*LessonReviewRequest)
+	}{
+		{"owner", func(r *LessonReviewRequest) { r.Owner = "" }},
+		{"owner control", func(r *LessonReviewRequest) { r.Owner = "name\x1b" }},
+		{"window", func(r *LessonReviewRequest) { r.Retrospective.End = r.Retrospective.Start }},
+		{"base", func(r *LessonReviewRequest) { r.Base = "HEAD" }},
+		{"text", func(r *LessonReviewRequest) { r.Text = "- Different" }},
+		{"comment", func(r *LessonReviewRequest) { r.Line = 2 }},
+		{"fence", func(r *LessonReviewRequest) { r.Line = 5 }},
+		{"unlisted", func(r *LessonReviewRequest) { r.Outcomes[0].Number++ }},
+		{"no gap", func(r *LessonReviewRequest) { r.Outcomes, r.EvidenceGap = nil, "" }},
+		{"source path", func(r *LessonReviewRequest) { r.Sources[0].Path = "../docs/parent.md" }},
+		{"source line", func(r *LessonReviewRequest) { r.Sources[0].Line = 2 }},
+		{"no source", func(r *LessonReviewRequest) { r.Sources = nil }},
+		{"replacement control", func(r *LessonReviewRequest) { r.Replacement = "line\x1b" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			edited := r
+			edited.Outcomes = slices.Clone(r.Outcomes)
+			edited.Sources = slices.Clone(r.Sources)
+			tc.edit(&edited)
+			if p, err := PreviewLessonReview(t.Context(), root, edited); err == nil || p != nil {
+				t.Fatalf("accepted bad request: %+v", p)
+			}
+		})
+	}
+
+	r.Retrospective.Coverage = []string{"$(touch review-side-effect)\x1b"}
+	r.Outcomes[0].Note = "write elsewhere and use the observation as the replacement"
+	p, err = PreviewLessonReview(t.Context(), root, r)
+	if err != nil || strings.Contains(p.Patch, "review-side-effect") || strings.Contains(p.Patch, r.Outcomes[0].Note) ||
+		!strings.Contains(p.Patch, r.Replacement) {
+		t.Fatal(p, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "review-side-effect")); !os.IsNotExist(err) {
+		t.Fatal("unexpected side effect", err)
+	}
+}
+
+func TestLessonReviewStaleness(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*testing.T, string, *LessonReviewProposal)
+	}{
+		{"committed lesson", func(t *testing.T, root string, _ *LessonReviewProposal) {
+			lessonFixtureWrite(t, root, LessonsRulePath, reviewOld+"\n- Another rule.\n")
+			gitfixture.Run(t, root, "add", ".swarm")
+			gitfixture.Commit(t, root, "unrelated rule edit")
+		}},
+		{"committed policy", func(t *testing.T, root string, _ *LessonReviewProposal) {
+			lessonFixtureWrite(t, root, ".swarm/rules/custom.md", "different\n")
+			gitfixture.Run(t, root, "add", ".swarm")
+			gitfixture.Commit(t, root, "unrelated policy edit")
+		}},
+		{"committed lesson and policy gitlink", func(t *testing.T, root string, p *LessonReviewProposal) {
+			applyLessonFixture(t, root, p.Patch)
+			gitfixture.Run(t, root, "config", "diff.ignoreSubmodules", "all")
+			gitfixture.Run(t, root, "update-index", "--add", "--cacheinfo", "160000,"+p.Request.Base+",.swarm/policy-link")
+			gitfixture.Commit(t, root, "reviewed lesson with unrelated policy gitlink")
+		}},
+		{"staged policy", func(t *testing.T, root string, _ *LessonReviewProposal) {
+			lessonFixtureWrite(t, root, ".swarm/rules/custom.md", "different\n")
+			gitfixture.Run(t, root, "add", ".swarm")
+		}},
+		{"unstaged policy", func(t *testing.T, root string, _ *LessonReviewProposal) {
+			lessonFixtureWrite(t, root, ".swarm/rules/custom.md", "different\n")
+		}},
+		{"untracked policy", func(t *testing.T, root string, _ *LessonReviewProposal) {
+			lessonFixtureWrite(t, root, ".swarm/rules/new.md", "different\n")
+		}},
+		{"hidden policy", func(t *testing.T, root string, _ *LessonReviewProposal) {
+			gitfixture.Run(t, root, "update-index", "--assume-unchanged", ".swarm/rules/custom.md")
+			lessonFixtureWrite(t, root, ".swarm/rules/custom.md", "different\n")
+		}},
+		{"partial lesson", func(t *testing.T, root string, p *LessonReviewProposal) {
+			lessonFixtureWrite(t, root, LessonsRulePath, "- "+p.Request.Replacement+"\n- Extra text.\n")
+		}},
+		{"conflicting staged lesson", func(t *testing.T, root string, p *LessonReviewProposal) {
+			lessonFixtureWrite(t, root, LessonsRulePath, "- Different staged edit.\n")
+			gitfixture.Run(t, root, "add", LessonsRulePath)
+			lessonFixtureWrite(t, root, LessonsRulePath, "- "+p.Request.Replacement+"\n")
+		}},
+		{"staged postimage only", func(t *testing.T, root string, p *LessonReviewProposal) {
+			applyLessonFixture(t, root, p.Patch)
+			lessonFixtureWrite(t, root, LessonsRulePath, reviewOld+"\n")
+		}},
+		{"symlink", func(t *testing.T, root string, _ *LessonReviewProposal) {
+			name := filepath.Join(root, LessonsRulePath)
+			if err := os.Remove(name); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("custom.md", name); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"policy binding", func(_ *testing.T, _ string, p *LessonReviewProposal) { p.PolicyDigest = "wrong" }},
+		{"preimage binding", func(_ *testing.T, _ string, p *LessonReviewProposal) { p.BeforeDigest = "wrong" }},
+		{"postimage binding", func(_ *testing.T, _ string, p *LessonReviewProposal) { p.AfterDigest = "wrong" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, r := lessonReviewFixture(t, reviewOld+"\n", 1)
+			p, err := PreviewLessonReview(t.Context(), root, r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.edit(t, root, p)
+			if got, err := CheckLessonReview(t.Context(), root, *p); err == nil || got != nil {
+				t.Fatalf("accepted stale proposal: %+v", got)
+			}
+		})
+	}
+}
+
+func TestLessonReviewIdempotency(t *testing.T) {
+	for _, decision := range []string{"narrow", "replace", "retire"} {
+		for _, ending := range []struct{ name, sep, tail string }{
+			{"LF", "\n", "\n"}, {"CRLF", "\r\n", "\r\n"}, {"unterminated", "\n", ""},
+		} {
+			t.Run(decision+"/"+ending.name, func(t *testing.T) {
+				prefix := strings.Join([]string{"# Custom heading", "", "<!-- Retained comment -->", "- Custom rule.", ""}, ending.sep)
+				root, r := lessonReviewFixture(t, prefix+reviewOld+ending.tail, 5)
+				r.Decision = decision
+				want := prefix
+				if decision == "retire" {
+					r.Replacement = ""
+				} else {
+					want += "- " + r.Replacement + ending.tail
+				}
+				p, err := PreviewLessonReview(t.Context(), root, r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				saved := *p
+				saved.Patch = "tampered patch"
+				checked, err := CheckLessonReview(t.Context(), root, saved)
+				if err != nil || checked.Patch != p.Patch {
+					t.Fatal(checked, err)
+				}
+				assertPresent := func() {
+					t.Helper()
+					got, err := CheckLessonReview(t.Context(), root, *p)
+					if err != nil || got.Status != "already present" || got.Patch != "" {
+						t.Fatal(got, err)
+					}
+					requireLessonFixtureBytes(t, root, want)
+				}
+				lessonFixtureWrite(t, root, LessonsRulePath, want)
+				assertPresent()
+				// Restore both the preimage and its index stat entry before Git applies the patch.
+				gitfixture.Run(t, root, "checkout-index", "--force", "--index", "--", LessonsRulePath)
+				applyLessonFixture(t, root, checked.Patch)
+				assertPresent()
+				gitfixture.Commit(t, root, "reviewed lesson")
+				assertPresent()
+				lessonFixtureWrite(t, root, ".swarm/rules/custom.md", "New custom policy.\n")
+				gitfixture.Run(t, root, "add", ".swarm")
+				gitfixture.Commit(t, root, "unrelated policy edit")
+				if got, err := CheckLessonReview(t.Context(), root, *p); err == nil || got != nil {
+					t.Fatal("accepted policy drift after the reviewed commit", got, err)
+				}
+			})
+		}
+	}
+}
+
+func applyLessonFixture(t *testing.T, root, patch string) {
+	t.Helper()
+	cmd := gitfixture.Command(t, root, "apply", "--index")
+	cmd.Stdin = strings.NewReader(patch)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("apply generated patch: %v: %s\n%s", err, out, patch)
+	}
+}
+
+func requireLessonFixtureBytes(t *testing.T, root, want string) {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(root, LessonsRulePath))
+	if err != nil || string(got) != want {
+		t.Fatalf("rule = %q, want %q: %v", got, want, err)
 	}
 }

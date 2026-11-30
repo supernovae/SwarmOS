@@ -1576,6 +1576,9 @@ func (m *Manager) AcquireFork(ctx context.Context, issue int, owner, agent, phas
 		if err != nil {
 			return nil, err
 		}
+		if err := m.DecompositionAdmission(ctx, st); err != nil {
+			return nil, err
+		}
 		if err := m.checkRoadmapPublicationAdmission(ctx, st, iss, wu); err != nil {
 			return nil, err
 		}
@@ -1583,9 +1586,6 @@ func (m *Manager) AcquireFork(ctx context.Context, issue int, owner, agent, phas
 			return nil, err
 		}
 		st.AttemptDiagnostics = nil
-		if err := m.DecompositionAdmission(ctx, st); err != nil {
-			return nil, err
-		}
 		if st.PRRevision != nil {
 			return nil, fmt.Errorf("issue #%d has a pending PR revision; use swarm pr work %d", issue, st.PRRevision.Number)
 		}

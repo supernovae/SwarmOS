@@ -164,29 +164,30 @@ const (
 )
 
 type PolicyRefreshReport struct {
-	Issue              int            `json:"issue"`
-	Classification     string         `json:"classification"`
-	Action             string         `json:"action"`
-	Reason             string         `json:"reason,omitempty"`
-	IssueRevision      string         `json:"issue_revision,omitempty"`
-	LedgerRevision     string         `json:"ledger_revision,omitempty"`
-	Approved           PolicyBaseline `json:"approved"`
-	Target             PolicyBaseline `json:"target"`
-	ContentEdited      bool           `json:"issue_content_changed_since_refresh,omitempty"`
-	TaskEdited         bool           `json:"task_edited"`
-	PlanReview         string         `json:"plan_review,omitempty"`
-	ChangedPaths       []string       `json:"changed_policy_paths"`
-	ClaimID            string         `json:"claim_id,omitempty"`
-	LeaseStatus        string         `json:"lease_status,omitempty"`
-	LeaseExpiry        *time.Time     `json:"lease_expiry,omitempty"`
-	Checkpoint         string         `json:"checkpoint_disposition,omitempty"`
-	CheckpointHead     string         `json:"checkpoint_head,omitempty"`
-	CheckpointRetained bool           `json:"checkpoint_retained_upstream,omitempty"`
-	CheckpointRef      string         `json:"checkpoint_branch,omitempty"`
-	PRNumber           int            `json:"pr_number,omitempty"`
-	PRStatus           string         `json:"pr_status,omitempty"`
-	Expect             string         `json:"expect,omitempty"`
-	Result             string         `json:"result,omitempty"`
+	RoadmapDraft       *RoadmapDraftStatus `json:"roadmap_draft,omitempty"`
+	Issue              int                 `json:"issue"`
+	Classification     string              `json:"classification"`
+	Action             string              `json:"action"`
+	Reason             string              `json:"reason,omitempty"`
+	IssueRevision      string              `json:"issue_revision,omitempty"`
+	LedgerRevision     string              `json:"ledger_revision,omitempty"`
+	Approved           PolicyBaseline      `json:"approved"`
+	Target             PolicyBaseline      `json:"target"`
+	ContentEdited      bool                `json:"issue_content_changed_since_refresh,omitempty"`
+	TaskEdited         bool                `json:"task_edited"`
+	PlanReview         string              `json:"plan_review,omitempty"`
+	ChangedPaths       []string            `json:"changed_policy_paths"`
+	ClaimID            string              `json:"claim_id,omitempty"`
+	LeaseStatus        string              `json:"lease_status,omitempty"`
+	LeaseExpiry        *time.Time          `json:"lease_expiry,omitempty"`
+	Checkpoint         string              `json:"checkpoint_disposition,omitempty"`
+	CheckpointHead     string              `json:"checkpoint_head,omitempty"`
+	CheckpointRetained bool                `json:"checkpoint_retained_upstream,omitempty"`
+	CheckpointRef      string              `json:"checkpoint_branch,omitempty"`
+	PRNumber           int                 `json:"pr_number,omitempty"`
+	PRStatus           string              `json:"pr_status,omitempty"`
+	Expect             string              `json:"expect,omitempty"`
+	Result             string              `json:"result,omitempty"`
 }
 
 type refreshObservation struct {
@@ -329,6 +330,23 @@ func refreshIntent(scope string, r PolicyRefreshReport) string {
 func (m *Manager) observePolicyRefresh(ctx context.Context, issue *tracker.Issue, lookup *approvalLookup, scope string, inventory bool) *refreshObservation {
 	n := issue.Number
 	st, rev, stateErr := m.loadRefreshState(ctx, n)
+	if stateErr == nil {
+		draft, err := m.InspectRoadmapDraft(ctx, st, issue)
+		if draft != nil || err != nil {
+			r := PolicyRefreshReport{Issue: n, IssueRevision: policyIssueRevision(issue), LedgerRevision: rev,
+				Classification: policyUnverifiable, Action: fmt.Sprintf("swarm issue status %d", n),
+				LeaseStatus: st.Lease.Status, RoadmapDraft: draft}
+			if err != nil {
+				r.Reason = err.Error()
+			} else {
+				r.Reason = draft.Reason
+				if draft.Kind == RoadmapNeedsApproval {
+					r.Action = fmt.Sprintf("swarm issue approve %d", n)
+				}
+			}
+			return &refreshObservation{issue: issue, state: st, report: r}
+		}
+	}
 	var wu *contract.WorkUnit
 	var parseErr error
 	if st != nil && (st.Roadmap != nil || st.RoadmapPending != "") {

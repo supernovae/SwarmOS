@@ -1404,6 +1404,98 @@ func TestCLIRoadmapRevisionApprovalAndWork(t *testing.T) {
 		t.Fatal("accepted --ready with reviewed apply")
 	}
 	f.must(t, append(slices.Clone(opts), "--apply", "--expect-preview", report.Report.PreviewDigest)...)
+	draft := f.state(t, child)
+	if draft.Roadmap == nil || draft.BaseSHA != "" {
+		t.Fatalf("expected a bound draft without an approved base: %+v", draft)
+	}
+	parent := strconv.Itoa(draft.Roadmap.Parent)
+	for _, args := range [][]string{{n, "--json"}, {parent, "--json"}, {"--json"}} {
+		out := f.must(t, append([]string{"issue", "status"}, args...)...)
+		var status struct{ Issues []issueStatus }
+		if err := json.Unmarshal([]byte(out), &status); err != nil {
+			t.Fatalf("status %v: %v %s", args, err, out)
+		}
+		var sawChild, sawParent bool
+		for _, entry := range status.Issues {
+			switch entry.Issue.Number {
+			case child:
+				sawChild = true
+				if entry.State.BaseSHA != "" || entry.RoadmapDraft == nil || entry.RoadmapDraft.Kind != lease.RoadmapNeedsApproval ||
+					!reflect.DeepEqual(entry.RoadmapDraft.Binding, draft.Roadmap) ||
+					entry.NextAction == nil || !strings.HasSuffix(strings.Join(entry.NextAction.Argv, " "), "issue approve "+n) {
+					t.Fatalf("draft status: %s", out)
+				}
+			case draft.Roadmap.Parent:
+				sawParent = true
+				if entry.State.BaseSHA != "" || entry.State.RoadmapPublication == nil || entry.NextAction != nil ||
+					entry.RoadmapDraft == nil || entry.RoadmapDraft.Kind != "roadmap_parent" {
+					t.Fatalf("parent status: %s", out)
+				}
+			}
+		}
+		if sawChild != (args[0] != parent) || sawParent != (args[0] != n) {
+			t.Fatalf("status %v did not include expected issues: %s", args, out)
+		}
+	}
+	out := f.must(t, "issue", "refresh", n, "--json")
+	var pendingApproval policyRefreshOutput
+	if err := json.Unmarshal([]byte(out), &pendingApproval); err != nil ||
+		pendingApproval.Action != "swarm issue approve "+n || pendingApproval.Expect != "" ||
+		pendingApproval.Approved.Base != "" || pendingApproval.Target.Base != "" ||
+		pendingApproval.RoadmapDraft == nil || !reflect.DeepEqual(pendingApproval.RoadmapDraft.Binding, draft.Roadmap) {
+		t.Fatalf("refresh before initial approval: %v %s", err, out)
+	}
+	if _, err := f.run("issue", "refresh", n, "--apply", "--expect", report.Report.PreviewDigest); !errors.Is(err, lease.ErrClaimFence) {
+		t.Fatalf("refresh apply before initial approval: %v", err)
+	}
+	if state := f.state(t, child); !reflect.DeepEqual(state, draft) {
+		t.Fatalf("read-only commands changed the draft: %+v", state)
+	}
+
+	t.Run("unfinished publication", func(t *testing.T) {
+		// The binding is durable before the final parent journal CAS. Inspect
+		// the snapshot between those writes using the completed apply fixture.
+		store := f.manager.Store()
+		body, rev, err := store.Load(ctx, draft.Roadmap.Parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		journal := f.state(t, draft.Roadmap.Parent)
+		journal.RoadmapPublication.Complete = false
+		unfinished, err := json.Marshal(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rev, err = store.CompareAndSwap(ctx, draft.Roadmap.Parent, rev, unfinished)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := store.CompareAndSwap(ctx, draft.Roadmap.Parent, rev, body); err != nil {
+				t.Fatal(err)
+			}
+		})
+		out := f.must(t, "issue", "status", "--json")
+		var status struct{ Issues []issueStatus }
+		if err := json.Unmarshal([]byte(out), &status); err != nil {
+			t.Fatal(err)
+		}
+		for number, kind := range map[int]string{child: "roadmap_draft_blocked", draft.Roadmap.Parent: "roadmap_parent_pending"} {
+			if !slices.ContainsFunc(status.Issues, func(entry issueStatus) bool {
+				return entry.Issue.Number == number && entry.RoadmapDraft != nil &&
+					entry.RoadmapDraft.Kind == kind && entry.NextAction == nil
+			}) {
+				t.Fatalf("missing unfinished status for #%d: %s", number, out)
+			}
+		}
+		out = f.must(t, "issue", "refresh", n, "--json")
+		var refresh policyRefreshOutput
+		if err := json.Unmarshal([]byte(out), &refresh); err != nil ||
+			refresh.Action != "swarm issue status "+n || refresh.Expect != "" {
+			t.Fatalf("refresh during publication: %v %s", err, out)
+		}
+	})
+
 	if _, err := f.run("issue", "claim", n, "--agent", "mock"); err == nil {
 		t.Fatal("bound task claimed without explicit approval")
 	}

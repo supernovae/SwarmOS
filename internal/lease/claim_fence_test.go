@@ -85,6 +85,7 @@ var claimFenceInventory = map[string]string{
 	"HasWorkerGateway":               "read-only admission, observation or local binding; no durable state write",
 	"InspectCheckpointCompletion":    "read-only admission, observation or local binding; no durable state write",
 	"InspectDecomposition":           "read-only admission, observation or local binding; no durable state write",
+	"InspectRoadmapDraft":            "read-only roadmap publication and initial approval observation",
 	"InspectSubmission":              "read-only admission, observation or local binding; no durable state write",
 	"InvalidatePRRevisionEvidence":   "",
 	"LedgerLayout":                   "read-only admission, observation or local binding; no durable state write",

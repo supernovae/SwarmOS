@@ -3744,3 +3744,168 @@ func TestVerifyDependenciesLocal(t *testing.T) {
 	})
 	verify("")
 }
+
+func refreshFixtureGit(t *testing.T, root string, args ...string) string {
+	t.Helper()
+	cmd := fixtureGitCommand(t, append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.invalid"}, args...)...)
+	cmd.Dir = root
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func refreshFixtureRemote(t *testing.T, root string) {
+	t.Helper()
+	remote := filepath.Join(t.TempDir(), "upstream.git")
+	refreshFixtureGit(t, root, "init", "--bare", "--initial-branch=main", remote)
+	refreshFixtureGit(t, root, "remote", "add", "origin", remote)
+	refreshFixtureGit(t, root, "push", "origin", "HEAD:refs/heads/main")
+}
+
+func refreshFixtureCommit(t *testing.T, root, path, text string) string {
+	t.Helper()
+	full := filepath.Join(root, path)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	refreshFixtureGit(t, root, "add", path)
+	refreshFixtureGit(t, root, "commit", "-m", "change "+path)
+	return refreshFixtureGit(t, root, "rev-parse", "HEAD")
+}
+
+type refreshEditingTracker struct {
+	tracker.Tracker
+	read func(context.Context, int) error
+}
+
+func (tr *refreshEditingTracker) GetIssue(ctx context.Context, n int) (*tracker.Issue, error) {
+	if err := tr.read(ctx, n); err != nil {
+		return nil, err
+	}
+	return tr.Tracker.GetIssue(ctx, n)
+}
+
+func TestPolicyRefreshFencing(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"winning claim and checkpoint", "edit at final recheck", "task edit during CAS", "text-only edit during CAS"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			m, local, issue := testManager(t)
+			n := issue.Number
+			refreshFixtureRemote(t, m.repoRoot)
+			base := refreshFixtureGit(t, m.repoRoot, "rev-parse", "HEAD")
+			taskPath := filepath.Join(t.TempDir(), "task")
+			refreshFixtureGit(t, m.repoRoot, "worktree", "add", "-b", "task", taskPath, base)
+			head := refreshFixtureCommit(t, taskPath, "task.txt", "saved work\n")
+			winner := refreshFixtureCommit(t, taskPath, "more.txt", "new claimant work\n")
+			st, revision, err := m.load(ctx, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.Branch, st.HeadSHA, st.CheckpointHeads = "task", head, []string{head}
+			st.resumeMarker = &resumeMarker{Version: 1, Scope: "fixture", Lifecycle: "fixture"}
+			body, err := marshalCoordinatorState(st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := m.store
+			revision, err = original.CompareAndSwap(ctx, n, revision, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refreshFixtureCommit(t, m.repoRoot, ".swarm/new-policy.md", "new policy\n")
+			refreshFixtureGit(t, m.repoRoot, "push", "origin", "HEAD:refs/heads/main")
+			preview, err := m.PreviewPolicyRefresh(ctx, n)
+			if err != nil || preview.Classification != policyCheckpoint || preview.Expect == "" {
+				t.Fatalf("preview %+v: %v", preview, err)
+			}
+			oldComments, err := local.ListComments(ctx, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			edited := strings.Replace(issue.Body, "Harden coordination state", "Intervening task edit", 1)
+			if kind == "text-only edit during CAS" {
+				edited = issue.Body + "\n<!-- edited description -->\n"
+			}
+			edit := func(ctx context.Context, n int) error {
+				_, err := local.UpdateIssueBody(ctx, n, edited)
+				return err
+			}
+			writes := &issue505ConflictStore{Store: original, conflict: func(ctx context.Context, n int, rev string) error {
+				switch kind {
+				case "winning claim and checkpoint":
+					st.Lease.Status, st.Lease.Owner, st.Lease.ClaimID = "active", "winner", "successor"
+					st.Lease.ExpiresAt = time.Now().Add(time.Hour)
+					st.HeadSHA, st.CheckpointHeads = winner, []string{head, winner}
+					raw, err := marshalCoordinatorState(st)
+					if err != nil {
+						return err
+					}
+					_, err = original.CompareAndSwap(ctx, n, rev, raw)
+					return err
+				case "task edit during CAS", "text-only edit during CAS":
+					return edit(ctx, n)
+				default:
+					return nil
+				}
+			}}
+			m.store = writes
+			if kind == "edit at final recheck" {
+				reads := 0
+				m.tracker = &refreshEditingTracker{Tracker: local, read: func(ctx context.Context, n int) error {
+					reads++
+					if reads == 2 {
+						return edit(ctx, n)
+					}
+					return nil
+				}}
+			}
+			result, err := m.ApplyPolicyRefresh(ctx, n, "local-dev", preview.Expect)
+			if !errors.Is(err, ErrClaimFence) || result.Result != "" {
+				t.Fatalf("result %+v: %v", result, err)
+			}
+
+			persisted, finalRev, err := m.load(ctx, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantBody := edited
+			switch kind {
+			case "winning claim and checkpoint":
+				wantBody = issue.Body
+				if writes.calls != 1 || persisted.Lease.ClaimID != "successor" || persisted.HeadSHA != winner || persisted.resumeMarker == nil {
+					t.Fatalf("successor was changed: %+v, writes=%d", persisted, writes.calls)
+				}
+			case "edit at final recheck":
+				if writes.calls != 0 || finalRev != revision || persisted.resumeMarker == nil {
+					t.Fatalf("final issue recheck changed the ledger: %+v, writes=%d", persisted, writes.calls)
+				}
+			default:
+				if writes.calls != 1 || finalRev == revision || persisted.TaskDigest != preview.Target.Task ||
+					persisted.HeadSHA != head || persisted.BaseSHA != preview.Target.Base {
+					t.Fatalf("write adopted different inputs: %+v, writes=%d", persisted, writes.calls)
+				}
+				if err := m.checkApprovedState(ctx, n, persisted); !errors.Is(err, ErrApprovalRequired) {
+					t.Fatalf("approval authorized edited body: %v", err)
+				}
+				if _, err := m.Acquire(ctx, n, "local-dev", "mock", "plan", time.Hour, 1); !errors.Is(err, ErrApprovalRequired) {
+					t.Fatalf("edited body admitted to a claim: %v", err)
+				}
+			}
+			latest, err := local.GetIssue(ctx, n)
+			if err != nil || latest.Body != wantBody || refreshFixtureGit(t, taskPath, "rev-parse", "HEAD") != winner {
+				t.Fatalf("tracker or worktree changed unexpectedly: %+v %v", latest, err)
+			}
+			comments, err := local.ListComments(ctx, n)
+			if err != nil || !reflect.DeepEqual(oldComments, comments) {
+				t.Fatalf("refused refresh projected a comment: %v", err)
+			}
+		})
+	}
+}

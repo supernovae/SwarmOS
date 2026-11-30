@@ -33,6 +33,16 @@ func ParseWorkUnitFromIssue(issueNum int, title, body string) (*WorkUnit, error)
 }
 
 func ParseWorkUnitFromIssueWithRoot(issueNum int, title, body, repoRoot string) (*WorkUnit, error) {
+	return parseWorkUnitFromIssue(issueNum, title, body, repoRoot, true)
+}
+
+// ParseInlineWorkUnit reads only the tracker issue. It never opens a path
+// supplied by the issue or reads from the invoking checkout.
+func ParseInlineWorkUnit(issueNum int, title, body string) (*WorkUnit, error) {
+	return parseWorkUnitFromIssue(issueNum, title, body, "", false)
+}
+
+func parseWorkUnitFromIssue(issueNum int, title, body, repoRoot string, allowExternal bool) (*WorkUnit, error) {
 	cleanBody := StripHTMLComments(body)
 
 	var wu *WorkUnit
@@ -64,7 +74,7 @@ func ParseWorkUnitFromIssueWithRoot(issueNum int, title, body, repoRoot string) 
 	}
 
 	// 3. Check external file reference
-	if wu == nil {
+	if wu == nil && allowExternal {
 		if matches := externalPathRegex.FindStringSubmatch(cleanBody); len(matches) > 1 {
 			relPath := strings.TrimSpace(matches[1])
 			cleanPath := filepath.Clean(relPath)
@@ -83,6 +93,9 @@ func ParseWorkUnitFromIssueWithRoot(issueNum int, title, body, repoRoot string) 
 		}
 	}
 	if wu == nil {
+		if !allowExternal {
+			return nil, fmt.Errorf("issue #%d requires an inline WorkUnit for policy refresh", issueNum)
+		}
 		return nil, fmt.Errorf("issue #%d does not contain a valid SwarmOS WorkUnit (expected fenced YAML, ### Objective markdown sections, or swarm-workunit-path)", issueNum)
 	}
 	if wu.IssueNumber != 0 && issueNum > 0 && wu.IssueNumber != issueNum {

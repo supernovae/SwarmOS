@@ -210,6 +210,7 @@ swarm issue review-plan approves the implementation plan, not the finished PR.`,
 				return emptySubmitError(issue, state.BaseSHA)
 			}
 			p.Next("validation")
+			validatedApproval := state
 			validationOpts := validation.ValidateOptions{DirectIssueReuse: !rootOpts.Fork && !manager.HasWorkerGateway(), Version: Version, ClaimID: state.Lease.ClaimID, OnProgress: p.Observe, BaseSHA: state.BaseSHA, ForkMode: rootOpts.Fork || manager.HasWorkerGateway(), LookupEnv: rootOpts.lookupEnv, DependencyPolicy: rootOpts.dependencyPolicy(worktree)}
 			acceptanceBefore, _ := validation.AcceptanceCandidateIdentity(ctx, worktree, validationOpts)
 			report, reason, valErr := validation.ReuseWithReason(ctx, worktree, validationOpts, owner, state.Artifacts)
@@ -321,6 +322,18 @@ swarm issue review-plan approves the implementation plan, not the finished PR.`,
 			prTitle := fmt.Sprintf("%s (#%d)", iss.Title, issue)
 			stateRef := manager.LedgerLayout().StateRef(issue)
 			prSection := draftPRSectionWithContext(unit, state, stateRef, lease.PublicProjectionContext(tr), manager.UpstreamRemote())
+			if !rootOpts.Fork && !manager.HasWorkerGateway() && state.ForkRepo == "" {
+				scope := unavailableCheckpointScope(state.BaseSHA, state.HeadSHA, "recorded checkpoint or approval differs from validation")
+				if state.HeadSHA == head && report.HeadSHA == head && state.BaseSHA == report.BaseSHA &&
+					state.BaseSHA == validatedApproval.BaseSHA &&
+					state.BaseBranch == validatedApproval.BaseBranch && state.TaskDigest == validatedApproval.TaskDigest &&
+					state.PolicyDigest == validatedApproval.PolicyDigest && state.PolicyTreeDigest == validatedApproval.PolicyTreeDigest &&
+					state.EffectiveGate == validatedApproval.EffectiveGate && state.ApprovedBy == validatedApproval.ApprovedBy &&
+					state.ApprovedAt.Equal(validatedApproval.ApprovedAt) {
+					scope = compareCheckpointScope(ctx, root, state.BaseSHA, head, unit.ExpectedWrites)
+				}
+				prSection += scope.description()
+			}
 			retryCommand := strings.Split(submissionRecoveryCommand(0, rootOpts), " pr rebase ")[0] + fmt.Sprintf(" issue submit %d", issue)
 			prHead := branch
 			if rootOpts.Fork {

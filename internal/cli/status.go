@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -82,8 +83,9 @@ type issueStatus struct {
 	ClaimBudget     *lease.ClaimBudget `json:"claim_budget,omitempty"`
 	// Set for a fork-mode claim whose upstream coordinator predates budgets.
 	ClaimBudgetUnavailable bool                        `json:"claim_budget_unavailable,omitempty"`
-	PlanReplanLimit        int                         `json:"plan_replan_limit"`
+	PlanReplanLimit        *int                        `json:"plan_replan_limit,omitempty"`
 	Checkpoint             *workspace.CheckpointState  `json:"checkpoint,omitempty"`
+	CheckpointScope        *checkpointScope            `json:"checkpoint_scope,omitempty"`
 	Repository             string                      `json:"repository"`
 	Issue                  *tracker.Issue              `json:"issue"`
 	State                  *lease.IssueState           `json:"state"`
@@ -151,19 +153,48 @@ func newStatusCmd(options *RootOptions) *cobra.Command {
 				if state != nil {
 					provenance = append(provenance, state.Attestations...)
 				}
-				entry := issueStatus{Repository: target.Repo, Issue: issue, State: state, Provenance: provenance, RoleRuns: lease.RoleRuns(state)}
-				if wu, parseErr := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body); parseErr == nil {
+				entry := issueStatus{PlanReplanLimit: new(int), Repository: target.Repo, Issue: issue, State: state, Provenance: provenance, RoleRuns: lease.RoleRuns(state)}
+				wu, parseErr := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
+				if parseErr == nil {
 					r := lease.RecordedReadiness(state, wu.Acceptance)
 					entry.Readiness = &r
 					entry.KnownGaps = lease.KnownGaps(state, wu)
+				} else {
+					wu = nil
+				}
+				if issueNumber != 0 && state != nil && state.Branch != "" {
+					remote := manager.UpstreamRemote()
+					if options.Fork {
+						remote = options.effectiveForkRemote()
+					}
+					observed := workspace.InspectCheckpoint(cmd.Context(), target.Path, remote, issueNumber, state.Branch, state.HeadSHA)
+					entry.Checkpoint = &observed
+				}
+				baseUnavailable := false
+				if issueNumber != 0 && state != nil && hasGitLedger(manager.Store()) {
+					ctx := cmd.Context()
+					baseUnavailable = state.BaseSHA != "" && !verifyCheckpointCommit(ctx, target.Path, state.BaseSHA)
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					scope := observeCheckpointScope(ctx, target.Path, state, entry.Checkpoint, wu, baseUnavailable)
+					entry.CheckpointScope = &scope
+					if baseUnavailable {
+						entry.PlanReplanLimit = nil
+					}
 				}
 				if state != nil {
+					if state.EffectiveGate == contract.GateHuman && parseErr != nil {
+						return parseErr
+					}
 					entry.Decomposition = manager.InspectDecomposition(cmd.Context(), state)
+					entry.Repair = validation.RepairFromArtifact(state.Artifacts, state.BaseSHA)
+					if !options.Fork && parseErr == nil {
+						entry.StoppedAt = recordedStop(state, options.now())
+					}
+				}
+				if state != nil && !baseUnavailable {
 					if state.EffectiveGate == contract.GateHuman {
-						wu, err := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
-						if err != nil {
-							return err
-						}
 						cfg, err := harness.LoadConfigAtContext(cmd.Context(), target.Path, state.BaseSHA)
 						if err != nil {
 							return err
@@ -174,7 +205,6 @@ func newStatusCmd(options *RootOptions) *cobra.Command {
 							entry.humanPlanAction = (stopContext{opts: &selected}).planApproval(issue.Number)
 						}
 					}
-					entry.Repair = validation.RepairFromArtifact(state.Artifacts, state.BaseSHA)
 					entry.ClaimBudget, err = manager.BudgetContext(cmd.Context(), state)
 					if err != nil {
 						return err
@@ -188,40 +218,29 @@ func newStatusCmd(options *RootOptions) *cobra.Command {
 						copyState.Lease.NextPhase = entry.PlanReview.NextPhase
 						entry.State = &copyState
 					}
-					entry.PlanReplanLimit, err = manager.PlanReplanLimitContext(cmd.Context(), state)
+					limit, err := manager.PlanReplanLimitContext(cmd.Context(), state)
 					if err != nil {
 						return err
 					}
+					entry.PlanReplanLimit = &limit
 				}
-				if issueNumber != 0 && state != nil && state.Branch != "" {
-					remote := manager.UpstreamRemote()
-					if options.Fork {
-						remote = options.effectiveForkRemote()
+				if !options.Fork && state != nil && !baseUnavailable && parseErr == nil {
+					cfg, cfgErr := harness.LoadConfigAtContext(cmd.Context(), target.Path, state.BaseSHA)
+					if cfgErr != nil {
+						return cfgErr
 					}
-					observed := workspace.InspectCheckpoint(cmd.Context(), target.Path, remote, issueNumber, state.Branch, state.HeadSHA)
-					entry.Checkpoint = &observed
-				}
-				if !options.Fork && state != nil {
-					wu, parseErr := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
-					if parseErr == nil {
-						cfg, cfgErr := harness.LoadConfigAtContext(cmd.Context(), target.Path, state.BaseSHA)
-						if cfgErr != nil {
-							return cfgErr
-						}
-						owner, ownerErr := tr.CurrentUser(cmd.Context())
-						if ownerErr != nil {
-							return ownerErr
-						}
-						token, tokenErr := lease.LoadClaimToken(target.Path, issue.Number)
-						if tokenErr != nil && !os.IsNotExist(tokenErr) {
-							return tokenErr
-						}
-						selected := *options
-						selected.Repo, selected.RepoRoot = target.Repo, target.Path
-						c := stopContext{opts: &selected, resource: "issue", number: issue.Number}
-						entry.StoppedAt = recordedStop(state, options.now())
-						entry.NextAction = c.statusAction(state, wu, cfg, entry.humanPlanAction, entry.Readiness, owner, token, options.now())
+					owner, ownerErr := tr.CurrentUser(cmd.Context())
+					if ownerErr != nil {
+						return ownerErr
 					}
+					token, tokenErr := lease.LoadClaimToken(target.Path, issue.Number)
+					if tokenErr != nil && !os.IsNotExist(tokenErr) {
+						return tokenErr
+					}
+					selected := *options
+					selected.Repo, selected.RepoRoot = target.Repo, target.Path
+					c := stopContext{opts: &selected, resource: "issue", number: issue.Number}
+					entry.NextAction = c.statusAction(state, wu, cfg, entry.humanPlanAction, entry.Readiness, owner, token, options.now())
 				}
 				entries = append(entries, entry)
 			}
@@ -278,7 +297,9 @@ func newStatusCmd(options *RootOptions) *cobra.Command {
 			if o := state.PROutcome; o != nil {
 				fmt.Fprintf(cmd.OutOrStdout(), "PR outcome: %s (merge=%s)\n", o.Status, o.MergeCommitSHA)
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Automatic plan retries: %d/%d\n", state.PlanReplanCount, entry.PlanReplanLimit)
+			if entry.PlanReplanLimit != nil {
+				fmt.Fprintf(cmd.OutOrStdout(), "Automatic plan retries: %d/%d\n", state.PlanReplanCount, *entry.PlanReplanLimit)
+			}
 			d := entry.PlanReview
 			if d != nil {
 				fmt.Fprintf(cmd.OutOrStdout(), "Plan review round: %d; operator decision needed: %t\n", d.Round, d.OperatorDecision)
@@ -310,6 +331,9 @@ func newStatusCmd(options *RootOptions) *cobra.Command {
 				fmt.Fprint(cmd.OutOrStdout(), lease.PlanSummary(state, false))
 				if entry.Checkpoint != nil {
 					fmt.Fprintf(cmd.OutOrStdout(), "Checkpoint: %s\n", entry.Checkpoint.String())
+				}
+				if entry.CheckpointScope != nil {
+					fmt.Fprint(cmd.OutOrStdout(), entry.CheckpointScope.text())
 				}
 				fmt.Fprintf(cmd.OutOrStdout(), "Base: %s\nTask: %s\nApproved by: %s\n", state.BaseSHA, state.TaskDigest, state.ApprovedBy)
 				if reason, ok := lease.SupersededReview(state); ok {
@@ -366,4 +390,44 @@ func newStatusCmd(options *RootOptions) *cobra.Command {
 	cmd.Flags().BoolVar(&all, "all", false, "Inspect all registered repositories")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit structured authoritative status")
 	return cmd
+}
+
+func observeCheckpointScope(ctx context.Context, root string, state *lease.IssueState, observed *workspace.CheckpointState, unit *contract.WorkUnit, baseUnavailable bool) checkpointScope {
+	unavailable := func(reason string) checkpointScope {
+		return unavailableCheckpointScope(state.BaseSHA, state.HeadSHA, reason)
+	}
+	if baseUnavailable {
+		return unavailable("approved base commit could not be verified locally")
+	}
+	if observed == nil || state.HeadSHA == "" {
+		return unavailable("no recorded checkpoint to compare")
+	}
+	if observed.Error != "" || observed.Worktree.Error != "" || observed.LocalBranch.Error != "" || observed.RemoteBranch.Error != "" {
+		return unavailable("checkpoint lookup failed")
+	}
+	if observed.Rebasing {
+		return unavailable("checkpoint worktree is rebasing")
+	}
+	if observed.RemoteBranch.SHA != state.HeadSHA ||
+		((!observed.Worktree.Missing || observed.AttachedBranch != "") && observed.Worktree.SHA != state.HeadSHA) ||
+		(!observed.LocalBranch.Missing && observed.LocalBranch.SHA != state.HeadSHA) {
+		return unavailable("observed heads do not agree with the recorded checkpoint")
+	}
+	if unit == nil || state.TaskDigest != contract.DigestWorkUnit(unit) {
+		return unavailable("current WorkUnit does not match the approved task")
+	}
+	cfg, err := harness.LoadConfigAtContext(ctx, root, state.BaseSHA)
+	if err != nil || !lease.TaskApprovalCurrent(state, unit, cfg) {
+		return unavailable("approved task policy could not be verified")
+	}
+	return compareCheckpointScope(ctx, root, state.BaseSHA, state.HeadSHA, unit.ExpectedWrites)
+}
+
+func hasGitLedger(store coordination.Store) bool {
+	switch store.(type) {
+	case *coordination.GitStore, *coordination.ForkIndexedStore:
+		return true
+	default:
+		return false
+	}
 }

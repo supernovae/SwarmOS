@@ -117,7 +117,7 @@ func (m *Manager) approvalTarget(ctx context.Context, wu *contract.WorkUnit, loo
 	}
 	defaultPolicy, err := m.approvalPolicy(ctx, lookup, defaultBase)
 	if err != nil {
-		return target, err
+		return target, fmt.Errorf("load trusted default config: %w", err)
 	}
 	branch := defaultPolicy.config.BaseBranch
 	if wu.BaseBranch != "" {

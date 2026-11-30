@@ -376,21 +376,28 @@ func (s *GitStore) CompareAndSwap(ctx context.Context, n int, old string, next [
 // commitRefsTransient deliberately recognizes only the observed complete Git
 // diagnostic lines. Its input must already be redacted and must exclude argv.
 func commitRefsTransient(diagnostic, ref, porcelainSpec string) bool {
-	lower := strings.ToLower(diagnostic)
-	for _, denial := range []string{"authentication", "could not read username", "permission", "access denied", "authorization", "not authorized", "403", "401", "policy", "protected branch", "gh006", "gh013", "hook", "stale info", "non-fast-forward", "[rejected]"} {
-		if strings.Contains(lower, denial) {
-			return false
-		}
-	}
-	for _, line := range strings.Split(diagnostic, "\n") {
+	sourceOID, _, hasSource := strings.Cut(porcelainSpec, ":")
+	expectedPorcelain := "!\t" + porcelainSpec + "\t[remote rejected] (fatal error in commit_refs)"
+	transient := false
+	for line := range strings.SplitSeq(diagnostic, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "remote: fatal error in commit_refs" ||
-			line == "! [remote rejected] "+ref+" -> "+ref+" (fatal error in commit_refs)" ||
-			(porcelainSpec != "" && line == "!\t"+porcelainSpec+"\t[remote rejected] (fatal error in commit_refs)") {
-			return true
+		denialText := line
+		if hasSource && line == expectedPorcelain {
+			// A generated OID can contain an HTTP denial code by coincidence.
+			denialText = "!\t" + line[len("!\t")+len(sourceOID):]
+			transient = true
+		} else if line == "remote: fatal error in commit_refs" ||
+			line == "! [remote rejected] "+ref+" -> "+ref+" (fatal error in commit_refs)" {
+			transient = true
+		}
+		lower := strings.ToLower(denialText)
+		for _, denial := range []string{"authentication", "could not read username", "permission", "access denied", "authorization", "not authorized", "403", "401", "policy", "protected branch", "gh006", "gh013", "hook", "stale info", "non-fast-forward", "[rejected]"} {
+			if strings.Contains(lower, denial) {
+				return false
+			}
 		}
 	}
-	return false
+	return transient
 }
 
 // archiveLeaseRejected accepts only Git's client-side atomic lease rejection.

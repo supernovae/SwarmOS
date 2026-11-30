@@ -283,6 +283,64 @@ func TestGitCASRetryClassifier(t *testing.T) {
 			t.Fatal(r)
 		}
 	}
+
+	const (
+		oid401 = "47e4abf0468fef321a344640bbdba40154ba45f3"
+		oid403 = "47e4abf0468fef321a344640bbdba40354ba45f3"
+		oid    = "47e4abf0468fef321a344640bbdba40554ba45f3"
+		reason = "[remote rejected] (fatal error in commit_refs)"
+		legacy = "remote: fatal error in commit_refs"
+	)
+	record := func(spec string) string { return "!\t" + spec + "\t" + reason }
+	for _, layout := range []RefLayout{BranchLayout, HiddenLayout} {
+		t.Run(layout.Name(), func(t *testing.T) {
+			ref := layout.StateRef(306)
+			for _, fixture := range []struct{ name, oid string }{{"401", oid401}, {"403", oid403}} {
+				t.Run("source_"+fixture.name, func(t *testing.T) {
+					spec := fixture.oid + ":" + ref
+					if !commitRefsTransient(record(spec), ref, spec) {
+						t.Errorf("expected retry for %q", record(spec))
+					}
+				})
+			}
+
+			spec := oid + ":" + ref
+			exact := record(spec)
+			for _, veto := range []string{
+				"fatal: HTTP 401",
+				"fatal: HTTP 403",
+				"remote: PeRmIsSiOn denied",
+				"!\t" + oid + ":" + layout.StateRef(307) + "\t[rejected] (stale info)",
+			} {
+				for _, diagnostic := range []string{veto + "\n" + exact, exact + "\n" + veto} {
+					if commitRefsTransient(diagnostic, ref, spec) {
+						t.Errorf("unexpected retry for %q", diagnostic)
+					}
+				}
+			}
+			for _, nearMiss := range []string{
+				record(strings.Repeat("a", 40) + ":" + ref),
+				record(oid + ":" + layout.StateRef(307)),
+				"! " + spec + "\t" + reason,
+				exact + " extra",
+				legacy + "\n" + record(oid401+":"+ref),
+			} {
+				if commitRefsTransient(nearMiss, ref, spec) {
+					t.Errorf("unexpected retry for %q", nearMiss)
+				}
+			}
+			if commitRefsTransient(exact, ref, "") {
+				t.Errorf("unexpected retry without an expected refspec for %q", exact)
+			}
+			for _, issue := range []int{401, 403} {
+				destination := layout.StateRef(issue)
+				destinationSpec := oid + ":" + destination
+				if commitRefsTransient(record(destinationSpec), destination, destinationSpec) {
+					t.Errorf("unexpected retry for %q", record(destinationSpec))
+				}
+			}
+		})
+	}
 }
 
 func TestGitCASRetryTransport(t *testing.T) {

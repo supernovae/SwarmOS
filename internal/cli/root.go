@@ -361,12 +361,16 @@ func (o *RootOptions) issueArgs(args []string) []string {
 	}
 	return args
 }
-func (o *RootOptions) resolveTracker(cmd *cobra.Command) (tracker.Tracker, error) {
+func (o *RootOptions) resolveTracker(_ *cobra.Command) (tracker.Tracker, error) {
 	root := o.resolveRepoRoot()
 	backend, err := harness.ConfiguredTracker(root)
 	if err != nil {
 		return nil, err
 	}
+	return o.resolveTrackerBackend(root, backend)
+}
+
+func (o *RootOptions) resolveTrackerBackend(root, backend string) (tracker.Tracker, error) {
 	if backend == "local" {
 		if o.Fork {
 			return nil, fmt.Errorf("--fork requires the github tracker and cannot be used with tracker: local in .swarm/config.yaml")

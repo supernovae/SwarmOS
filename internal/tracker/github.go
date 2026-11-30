@@ -132,6 +132,35 @@ func (g *GitHubTracker) UpstreamRepo() string {
 	return g.owner + "/" + g.repo
 }
 
+// VerifyUpstreamRepository confirms the tracker is connected to the source
+// repository rather than a personal fork with an independent issue ledger.
+func (g *GitHubTracker) VerifyUpstreamRepository(ctx context.Context, fetchURL, pushURL string) error {
+	for _, remote := range []string{fetchURL, pushURL} {
+		matched := false
+		for _, prefix := range []string{"https://github.com/", "http://github.com/", "git@github.com:", "ssh://git@github.com/"} {
+			if slug, ok := strings.CutPrefix(strings.TrimSuffix(remote, ".git"), prefix); ok && strings.EqualFold(slug, g.UpstreamRepo()) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("policy refresh requires Git fetch and push destinations for %s", g.UpstreamRepo())
+		}
+	}
+	var repo struct {
+		FullName string `json:"full_name"`
+		Fork     *bool  `json:"fork"`
+	}
+	path := "repos/" + url.PathEscape(g.owner) + "/" + url.PathEscape(g.repo)
+	if err := g.client.DoWithContext(ctx, "GET", path, nil, &repo); err != nil {
+		return fmt.Errorf("verify upstream repository: %w", err)
+	}
+	if repo.Fork == nil || *repo.Fork || !strings.EqualFold(repo.FullName, g.UpstreamRepo()) {
+		return fmt.Errorf("policy refresh requires a verified non-fork GitHub repository")
+	}
+	return nil
+}
+
 func (g *GitHubTracker) RESTClient() *api.RESTClient {
 	return g.client
 }

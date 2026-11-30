@@ -334,63 +334,65 @@ type IssueState struct {
 	UpstreamAdvisoryReview *UpstreamAdvisoryReview `json:"upstream_advisory_review,omitempty"`
 	resumeMarker           *resumeMarker
 
-	BaseBranch             string                          `json:"base_branch,omitempty"`
-	CheckpointHeads        []string                        `json:"checkpoint_heads,omitempty"`
-	ResumeCheckpointBranch string                          `json:"resume_checkpoint_branch,omitempty"`
-	ClaimBudget            *ClaimBudget                    `json:"claim_budget,omitempty"`
-	RevisionPlan           *workspace.RevisionPlanContext  `json:"revision_plan,omitempty"`
-	PlanReviewHistory      []workspace.PlanReviewEvidence  `json:"plan_review_history,omitempty"`
-	PlanReviewSequence     int                             `json:"plan_review_sequence,omitempty"`
-	PlanReplanCount        int                             `json:"plan_replan_count"`
-	HumanPlanReview        *PlanRejection                  `json:"human_plan_review,omitempty"`
-	HumanDraftCount        int                             `json:"human_draft_count,omitempty"`
-	PlanGeneration         int                             `json:"plan_generation,omitempty"`
-	PlanReservation        *PlanDraftReservation           `json:"plan_reservation,omitempty"`
-	CompletePlan           *PlanPair                       `json:"complete_plan,omitempty"`
-	ValidationRepairCount  int                             `json:"validation_repair_count,omitempty"`
-	PlanRetryReceipt       *PlanRetryReceipt               `json:"plan_retry_receipt,omitempty"`
-	PlanRetryReservation   *RetryReservation               `json:"plan_retry_reservation,omitempty"`
-	RepairRetryReservation *RetryReservation               `json:"repair_retry_reservation,omitempty"`
-	ValidationRepairKey    string                          `json:"validation_repair_key,omitempty"`
-	PendingPlanReview      *PlanRejection                  `json:"pending_plan_review,omitempty"`
-	NextPhaseReason        string                          `json:"next_phase_reason,omitempty"`
-	ClaimPreviousBase      string                          `json:"-"`
-	RebaseApprovalAudit    string                          `json:"rebase_approval_audit,omitempty"`
-	DroppedCheckpoint      *workspace.DroppedCheckpoint    `json:"dropped_checkpoint,omitempty"`
-	CheckpointDropped      bool                            `json:"-"`
-	DiscardedCheckpoints   []DiscardedCheckpoint           `json:"discarded_checkpoints,omitempty"`
-	FreshStart             *workspace.FreshStart           `json:"fresh_start,omitempty"`
-	SubmittedBaseSHA       string                          `json:"submitted_base_sha,omitempty"`
-	PreviousBaseSHA        string                          `json:"previous_base_sha,omitempty"`
-	LastRebase             *RebaseEvidence                 `json:"last_rebase,omitempty"`
-	RebaseTransitions      []coordination.CheckpointRebase `json:"rebase_transitions,omitempty"`
-	PolicyTreeDigest       string                          `json:"policy_tree_digest,omitempty"`
-	ApprovalTransition     *ApprovalTransition             `json:"approval_transition,omitempty"`
-	CarryReason            string                          `json:"carry_reason,omitempty"`
-	ChangedPolicyPaths     []string                        `json:"changed_policy_paths,omitempty"`
-	CleanupHistory         []CleanupReservation            `json:"cleanup_history,omitempty"`
-	Cleanup                *CleanupReservation             `json:"cleanup,omitempty"`
-	PROutcome              *PROutcome                      `json:"pr_outcome,omitempty"`
-	SubmittedHeadSHA       string                          `json:"submitted_head_sha,omitempty"`
-	Lease                  contract.Lease                  `json:"lease"`
-	Artifacts              []contract.Artifact             `json:"artifacts,omitempty"`
-	Attestations           []contract.RoleAttestation      `json:"attestations,omitempty"`
-	RoleRuns               []contract.RoleRunTelemetry     `json:"role_runs,omitempty"` // bounded history of artifact-producing runs and classified failed runs; failed rows do not advance attempt counters
-	ProjectionCommentID    int64                           `json:"projection_comment_id,omitempty"`
-	TaskDigest             string                          `json:"task_digest"`
-	PolicyDigest           string                          `json:"policy_digest"`
-	BaseSHA                string                          `json:"base_sha"`
-	HeadSHA                string                          `json:"head_sha,omitempty"`
-	Branch                 string                          `json:"branch,omitempty"`
-	ApprovedBy             string                          `json:"approved_by,omitempty"`
-	ApprovedAt             time.Time                       `json:"approved_at,omitempty"`
-	PRNumber               int                             `json:"pr_number,omitempty"`
-	PRRevision             *PRRevision                     `json:"pr_revision,omitempty"`
-	EffectiveGate          contract.GateMode               `json:"effective_gate,omitempty"`
-	PRURL                  string                          `json:"pr_url,omitempty"`
-	ForkRepo               string                          `json:"fork_repo,omitempty"`
-	LastForkRequestID      int64                           `json:"last_fork_request_id,omitempty"`
-	ClaimRevocations       []ClaimRevocation               `json:"claim_revocations,omitempty"`
+	BaseBranch                 string                          `json:"base_branch,omitempty"`
+	CheckpointHeads            []string                        `json:"checkpoint_heads,omitempty"`
+	ResumeCheckpointBranch     string                          `json:"resume_checkpoint_branch,omitempty"`
+	ClaimBudget                *ClaimBudget                    `json:"claim_budget,omitempty"`
+	RevisionPlan               *workspace.RevisionPlanContext  `json:"revision_plan,omitempty"`
+	PlanReviewHistory          []workspace.PlanReviewEvidence  `json:"plan_review_history,omitempty"`
+	PlanReviewSequence         int                             `json:"plan_review_sequence,omitempty"`
+	PlanReplanCount            int                             `json:"plan_replan_count"`
+	HumanPlanReview            *PlanRejection                  `json:"human_plan_review,omitempty"`
+	HumanDraftCount            int                             `json:"human_draft_count,omitempty"`
+	PlanGeneration             int                             `json:"plan_generation,omitempty"`
+	PlanReservation            *PlanDraftReservation           `json:"plan_reservation,omitempty"`
+	CompletePlan               *PlanPair                       `json:"complete_plan,omitempty"`
+	ValidationRepairCount      int                             `json:"validation_repair_count,omitempty"`
+	PlanRetryReceipt           *PlanRetryReceipt               `json:"plan_retry_receipt,omitempty"`
+	PlanRetryReservation       *RetryReservation               `json:"plan_retry_reservation,omitempty"`
+	RepairRetryReservation     *RetryReservation               `json:"repair_retry_reservation,omitempty"`
+	ValidationRepairKey        string                          `json:"validation_repair_key,omitempty"`
+	PendingPlanReview          *PlanRejection                  `json:"pending_plan_review,omitempty"`
+	NextPhaseReason            string                          `json:"next_phase_reason,omitempty"`
+	ClaimPreviousBase          string                          `json:"-"`
+	RebaseApprovalAudit        string                          `json:"rebase_approval_audit,omitempty"`
+	DroppedCheckpoint          *workspace.DroppedCheckpoint    `json:"dropped_checkpoint,omitempty"`
+	CheckpointDropped          bool                            `json:"-"`
+	DiscardedCheckpoints       []DiscardedCheckpoint           `json:"discarded_checkpoints,omitempty"`
+	FreshStart                 *workspace.FreshStart           `json:"fresh_start,omitempty"`
+	SubmittedBaseSHA           string                          `json:"submitted_base_sha,omitempty"`
+	PreviousBaseSHA            string                          `json:"previous_base_sha,omitempty"`
+	LastRebase                 *RebaseEvidence                 `json:"last_rebase,omitempty"`
+	RebaseTransitions          []coordination.CheckpointRebase `json:"rebase_transitions,omitempty"`
+	PolicyRefreshIssueRevision string                          `json:"policy_refresh_issue_revision,omitempty"`
+	PolicyRefreshToken         string                          `json:"policy_refresh_token,omitempty"`
+	PolicyTreeDigest           string                          `json:"policy_tree_digest,omitempty"`
+	ApprovalTransition         *ApprovalTransition             `json:"approval_transition,omitempty"`
+	CarryReason                string                          `json:"carry_reason,omitempty"`
+	ChangedPolicyPaths         []string                        `json:"changed_policy_paths,omitempty"`
+	CleanupHistory             []CleanupReservation            `json:"cleanup_history,omitempty"`
+	Cleanup                    *CleanupReservation             `json:"cleanup,omitempty"`
+	PROutcome                  *PROutcome                      `json:"pr_outcome,omitempty"`
+	SubmittedHeadSHA           string                          `json:"submitted_head_sha,omitempty"`
+	Lease                      contract.Lease                  `json:"lease"`
+	Artifacts                  []contract.Artifact             `json:"artifacts,omitempty"`
+	Attestations               []contract.RoleAttestation      `json:"attestations,omitempty"`
+	RoleRuns                   []contract.RoleRunTelemetry     `json:"role_runs,omitempty"` // bounded history of artifact-producing runs and classified failed runs; failed rows do not advance attempt counters
+	ProjectionCommentID        int64                           `json:"projection_comment_id,omitempty"`
+	TaskDigest                 string                          `json:"task_digest"`
+	PolicyDigest               string                          `json:"policy_digest"`
+	BaseSHA                    string                          `json:"base_sha"`
+	HeadSHA                    string                          `json:"head_sha,omitempty"`
+	Branch                     string                          `json:"branch,omitempty"`
+	ApprovedBy                 string                          `json:"approved_by,omitempty"`
+	ApprovedAt                 time.Time                       `json:"approved_at,omitempty"`
+	PRNumber                   int                             `json:"pr_number,omitempty"`
+	PRRevision                 *PRRevision                     `json:"pr_revision,omitempty"`
+	EffectiveGate              contract.GateMode               `json:"effective_gate,omitempty"`
+	PRURL                      string                          `json:"pr_url,omitempty"`
+	ForkRepo                   string                          `json:"fork_repo,omitempty"`
+	LastForkRequestID          int64                           `json:"last_fork_request_id,omitempty"`
+	ClaimRevocations           []ClaimRevocation               `json:"claim_revocations,omitempty"`
 }
 
 // ProvisionContext returns the authoritative recovery identity for issue
@@ -1119,17 +1121,7 @@ func RenderStateProjection(wu *contract.WorkUnit, st *IssueState, layout coordin
 	return sb.String()
 }
 func (m *Manager) ApproveTask(ctx context.Context, n int, owner string) (*IssueState, error) {
-	if m.gateway != nil {
-		return nil, fmt.Errorf("task approval is not permitted in fork mode")
-	}
-	actor, err := m.tracker.CurrentUser(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if owner == "" || owner != actor {
-		return nil, fmt.Errorf("approval owner must be authenticated actor")
-	}
-	if err = m.tracker.Authorize(ctx, "approve-task"); err != nil {
+	if err := m.authorizeTaskApproval(ctx, owner); err != nil {
 		return nil, err
 	}
 	if err := m.checkArchiveAdmission(ctx, n); err != nil {
@@ -1146,39 +1138,7 @@ func (m *Manager) ApproveTask(ctx context.Context, n int, owner string) (*IssueS
 	if err != nil {
 		return nil, err
 	}
-	base, err := m.trustedBase()
-	if err != nil {
-		return nil, err
-	}
-	trustedCfg, err := harness.LoadConfigAtContext(ctx, m.repoRoot, base)
-	if err != nil {
-		return nil, fmt.Errorf("load trusted default config: %w", err)
-	}
-	branch := trustedCfg.BaseBranch
-	if wu.BaseBranch != "" {
-		branch = wu.BaseBranch
-	}
-	if branch != "" {
-		base, err = workspace.ResolveBranchFrom(m.repoRoot, m.UpstreamRemote(), branch)
-		if err != nil {
-			return nil, err
-		}
-	}
-	cfg, err := harness.LoadConfigAtContext(ctx, m.repoRoot, base)
-	if err != nil {
-		return nil, fmt.Errorf("load approved policy: %w", err)
-	}
-	wf, err := harness.LoadWorkflowAtContext(ctx, m.repoRoot, wu.Workflow, base)
-	if err != nil {
-		return nil, err
-	}
-	gate, err := contract.ResolveGate(wu.Gate, wf.DefaultGate, cfg.DefaultGate)
-	if err != nil {
-		return nil, err
-	}
-	sec := cfg.Security
-	digest := contract.DigestApprovedBranchPolicy(base, cfg, branch)
-	tree, err := workspace.PolicyTreeDigest(ctx, m.repoRoot, base)
+	target, err := m.approvalTarget(ctx, wu, newApprovalLookup(false))
 	if err != nil {
 		return nil, err
 	}
@@ -1189,82 +1149,110 @@ func (m *Manager) ApproveTask(ctx context.Context, n int, owner string) (*IssueS
 		if old.Lease.Status == "active" && old.Lease.ExpiresAt.After(m.nowFn()) {
 			return nil, &AlreadyClaimedError{IssueNumber: n, Owner: old.Lease.Owner, ExpiresAt: old.Lease.ExpiresAt, CommentID: old.ProjectionCommentID}
 		}
-		if old.BaseSHA != base || old.TaskDigest != contract.DigestWorkUnit(wu) || old.PolicyDigest != digest {
+		if old.BaseSHA != target.Base || old.TaskDigest != target.Task || old.PolicyDigest != target.Policy {
 			if err := m.denyResume(n); err != nil {
 				return nil, err
 			}
-			dropPlanReviewHistory(old)
-			if old.TaskDigest != contract.DigestWorkUnit(wu) {
-				old.AttemptDiagnostics = nil
-				old.HumanPlanReview, old.CompletePlan = nil, nil
-				old.HumanDraftCount, old.PlanGeneration = 0, 0
-				old.PlanReservation = nil
-			}
-			old.ValidationRepairKey, old.ValidationRepairCount = "", 0
-			old.PlanReplanCount = 0
-			old.PendingPlanReview = nil
-			old.NextPhaseReason = ""
-			old.Lease.NextPhase = ""
-			old.PreviousBaseSHA = old.BaseSHA
-			if old.BaseBranch != branch {
-				invalidatePRRevisionEvidence(old)
-				old.CarryReason = "base branch changed"
-			} else {
-				m.carryApproval(ctx, old, wu, base, digest, tree)
-			}
 		}
-		if old.BaseSHA != base && old.ForkRepo == "" && old.PRNumber == 0 && old.PRRevision == nil {
-			if pending := old.DroppedCheckpoint; pending != nil {
-				contained, ancestryErr := workspace.BaseIsAncestor(ctx, m.repoRoot, pending.HeadSHA, base)
-				if ancestryErr != nil || !contained {
-					old.Branch, old.HeadSHA = pending.Branch, pending.HeadSHA
-					old.DroppedCheckpoint = nil
-				}
-			} else if old.HeadSHA != "" && old.Branch != "" {
-				contained, ancestryErr := workspace.BaseIsAncestor(ctx, m.repoRoot, old.HeadSHA, base)
-				if ancestryErr == nil && contained {
-					old.DroppedCheckpoint = &workspace.DroppedCheckpoint{Branch: old.Branch, HeadSHA: old.HeadSHA}
-					old.Branch, old.HeadSHA = "", ""
-					old.CheckpointDropped = true
-				}
-			}
-		}
-		old.PolicyTreeDigest = tree
-		old.TaskDigest = contract.DigestWorkUnit(wu)
-		old.PolicyDigest = digest
-		old.BaseSHA = base
-		old.BaseBranch = branch
-		old.EffectiveGate = gate
-		if _, superseded := SupersededReview(old); superseded && gate != contract.GateHuman {
-			invalidatePRRevisionEvidence(old)
-		}
-		old.ApprovedBy = owner
-		old.ApprovedAt = m.nowFn()
+		m.updateTaskApproval(ctx, old, wu, target, owner, false)
 		if _, err = m.saveWithIssue(ctx, n, rev, old, issue); err != nil {
 			return nil, err
 		}
-		for _, staleLabel := range []string{"swarm:draft", "swarm:needs-scope", "swarm:blocked"} {
-			_ = m.removeLabel(ctx, n, issue, staleLabel)
-		}
-		if err = m.addLabels(ctx, n, issue, []string{sec.ReadyLabel}); err != nil {
+		if err := m.projectTaskReady(ctx, n, issue, target.config.Security.ReadyLabel); err != nil {
 			return nil, err
 		}
 		return old, nil
 	} else if !errors.Is(err, coordination.ErrNotFound) {
 		return nil, err
 	}
-	st := &IssueState{Lease: contract.Lease{Version: 1, IssueNumber: n, Status: "draft"}, TaskDigest: contract.DigestWorkUnit(wu), PolicyDigest: digest, PolicyTreeDigest: tree, BaseSHA: base, BaseBranch: branch, EffectiveGate: gate, ApprovedBy: owner, ApprovedAt: m.nowFn()}
+	st := &IssueState{Lease: contract.Lease{Version: 1, IssueNumber: n, Status: "draft"}, TaskDigest: target.Task, PolicyDigest: target.Policy, PolicyTreeDigest: target.Tree, BaseSHA: target.Base, BaseBranch: target.Branch, EffectiveGate: target.Gate, ApprovedBy: owner, ApprovedAt: m.nowFn()}
 	if err = m.saveInitialApproval(ctx, n, issue, st); err != nil {
 		return nil, err
 	}
-	for _, staleLabel := range []string{"swarm:draft", "swarm:needs-scope", "swarm:blocked"} {
-		_ = m.removeLabel(ctx, n, issue, staleLabel)
-	}
-	if err = m.addLabels(ctx, n, issue, []string{sec.ReadyLabel}); err != nil {
+	if err := m.projectTaskReady(ctx, n, issue, target.config.Security.ReadyLabel); err != nil {
 		return nil, err
 	}
 	return st, nil
 }
+
+func (m *Manager) authorizeTaskApproval(ctx context.Context, owner string) error {
+	if m.gateway != nil {
+		return fmt.Errorf("task approval is not permitted in fork mode")
+	}
+	actor, err := m.tracker.CurrentUser(ctx)
+	if err != nil {
+		return err
+	}
+	if owner == "" || owner != actor {
+		return fmt.Errorf("approval owner must be authenticated actor")
+	}
+	return m.tracker.Authorize(ctx, "approve-task")
+}
+
+func (m *Manager) projectTaskReady(ctx context.Context, n int, issue *tracker.Issue, readyLabel string) error {
+	for _, staleLabel := range []string{"swarm:draft", "swarm:needs-scope", "swarm:blocked"} {
+		_ = m.removeLabel(ctx, n, issue, staleLabel)
+	}
+	return m.addLabels(ctx, n, issue, []string{readyLabel})
+}
+
+func (m *Manager) updateTaskApproval(ctx context.Context, old *IssueState, wu *contract.WorkUnit, target PolicyBaseline, owner string, refresh bool) {
+	base, branch, digest, tree, gate := target.Base, target.Branch, target.Policy, target.Tree, target.Gate
+	if old.BaseSHA != base || old.TaskDigest != target.Task || old.PolicyDigest != digest || (refresh && !target.matches(old)) {
+		dropPlanReviewHistory(old)
+		if old.TaskDigest != target.Task {
+			old.AttemptDiagnostics = nil
+			old.HumanPlanReview, old.CompletePlan = nil, nil
+			old.HumanDraftCount, old.PlanGeneration = 0, 0
+			old.PlanReservation = nil
+		}
+		old.ValidationRepairKey, old.ValidationRepairCount = "", 0
+		old.PlanReplanCount = 0
+		old.PendingPlanReview = nil
+		old.NextPhaseReason = ""
+		old.Lease.NextPhase = ""
+		old.PreviousBaseSHA = old.BaseSHA
+		if old.BaseBranch != branch || (refresh && old.EffectiveGate != gate) {
+			invalidatePRRevisionEvidence(old)
+			old.CarryReason = "base branch changed"
+			if old.BaseBranch == branch {
+				old.CarryReason = "effective gate changed"
+			}
+		} else {
+			m.carryApproval(ctx, old, wu, base, digest, tree)
+		}
+	}
+	if !refresh && old.BaseSHA != base && old.ForkRepo == "" && old.PRNumber == 0 && old.PRRevision == nil {
+		if pending := old.DroppedCheckpoint; pending != nil {
+			contained, ancestryErr := workspace.BaseIsAncestor(ctx, m.repoRoot, pending.HeadSHA, base)
+			if ancestryErr != nil || !contained {
+				old.Branch, old.HeadSHA = pending.Branch, pending.HeadSHA
+				old.DroppedCheckpoint = nil
+			}
+		} else if old.HeadSHA != "" && old.Branch != "" {
+			contained, ancestryErr := workspace.BaseIsAncestor(ctx, m.repoRoot, old.HeadSHA, base)
+			if ancestryErr == nil && contained {
+				old.DroppedCheckpoint = &workspace.DroppedCheckpoint{Branch: old.Branch, HeadSHA: old.HeadSHA}
+				old.Branch, old.HeadSHA = "", ""
+				old.CheckpointDropped = true
+			}
+		}
+	}
+	old.PolicyTreeDigest = tree
+	old.TaskDigest = target.Task
+	old.PolicyDigest = digest
+	old.BaseSHA = base
+	old.BaseBranch = branch
+	old.EffectiveGate = gate
+	if _, superseded := SupersededReview(old); superseded && gate != contract.GateHuman {
+		invalidatePRRevisionEvidence(old)
+	}
+	old.PolicyRefreshToken = ""
+	old.PolicyRefreshIssueRevision = ""
+	old.ApprovedBy = owner
+	old.ApprovedAt = m.nowFn()
+}
+
 func (m *Manager) trustedBase() (string, error) {
 	if m.repoRoot == "" {
 		return "", ErrStoreUnconfigured
@@ -1385,7 +1373,7 @@ func (m *Manager) acquire(ctx context.Context, n, prNumber int, owner, agent, ph
 	}
 	now := m.nowFn()
 	fresh := freshClaimBase(st, prNumber) && !(st.Lease.Status == "active" && st.Lease.ExpiresAt.After(now))
-	if !TaskApprovalCurrent(st, wu, cfg) {
+	if !refreshContentMatches(st, issue) || !TaskApprovalCurrent(st, wu, cfg) {
 		if fresh {
 			reason := "old-base approved policy digest changed"
 			if st.TaskDigest != contract.DigestWorkUnit(wu) {
@@ -1593,7 +1581,7 @@ func (m *Manager) AcquireFork(ctx context.Context, issue int, owner, agent, phas
 		if err = verifyTrust(cfg.Security, iss); err != nil {
 			return nil, err
 		}
-		if !TaskApprovalCurrent(st, wu, cfg) {
+		if !refreshContentMatches(st, iss) || !TaskApprovalCurrent(st, wu, cfg) {
 			return nil, &TaskApprovalError{IssueNumber: issue}
 		}
 		effectiveDur, err := approvedLeaseDuration(cfg.Lease.Duration, duration)
@@ -1730,7 +1718,7 @@ func (m *Manager) approvedIssue(ctx context.Context, n int, st *IssueState) (*tr
 	if err != nil {
 		return nil, err
 	}
-	if !TaskApprovalCurrent(st, wu, cfg) {
+	if !refreshContentMatches(st, issue) || !TaskApprovalCurrent(st, wu, cfg) {
 		return nil, &TaskApprovalError{IssueNumber: n}
 	}
 	return issue, nil

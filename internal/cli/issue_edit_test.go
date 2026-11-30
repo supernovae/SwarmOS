@@ -946,3 +946,412 @@ func TestIssueEditDependencyReapproval(t *testing.T) {
 		})
 	}
 }
+
+func policyRefreshCLIOrigin(t *testing.T, root string) string {
+	t.Helper()
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	prGit(t, root, "init", "--bare", "--initial-branch=main", origin)
+	prGit(t, root, "remote", "add", "origin", origin)
+	prGit(t, root, "push", "origin", "HEAD:refs/heads/main")
+	return origin
+}
+
+func runPolicyRefreshFixture(f *cliFixture, tr tracker.Tracker, args ...string) (string, error) {
+	cmd := f.command(&RootOptions{RepoRoot: f.root, trackerOverride: tr})
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	cmd.SetArgs(append([]string{"issue", "refresh"}, args...))
+	err := cmd.Execute()
+	return output.String(), err
+}
+
+func TestPolicyRefreshSelected(t *testing.T) {
+	t.Parallel()
+	f, issue, recording := newEditFixture(t)
+	ctx := context.Background()
+	policyRefreshCLIOrigin(t, f.root)
+	n := strconv.Itoa(issue.Number)
+	if _, err := f.manager.ApproveTask(ctx, issue.Number, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	other := f.create(t, "agent")
+	if _, err := f.manager.ApproveTask(ctx, other, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	otherNumber := strconv.Itoa(other)
+	beforeClaim, err := runPolicyRefreshFixture(f, recording, otherNumber, "--json")
+	var otherReport policyRefreshOutput
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(beforeClaim), &otherReport); err != nil || otherReport.Expect == "" {
+		t.Fatalf("preview before claim: %v %s", err, beforeClaim)
+	}
+	claim, err := f.manager.Acquire(ctx, other, "alice", "mock", "plan", time.Hour, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, claimRevision, err := f.manager.Store().Load(ctx, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runPolicyRefreshFixture(f, recording, otherNumber, "--apply", "--expect", otherReport.Expect); !errors.Is(err, lease.ErrClaimFence) {
+		t.Fatalf("live claim was not fenced: %v", err)
+	}
+	_, afterClaim, err := f.manager.Store().Load(ctx, other)
+	if err != nil || claimRevision != afterClaim || f.state(t, other).Lease.ClaimID != claim.Lease.ClaimID {
+		t.Fatalf("refusal changed the live claim: %v", err)
+	}
+	if _, err := f.manager.Release(ctx, other, "alice", "fixture complete"); err != nil {
+		t.Fatal(err)
+	}
+	// Make the work item and committed policy differ from their recorded approvals.
+	if _, err := f.tracker.UpdateIssueBody(ctx, issue.Number, strings.Replace(issue.Body, "old objective", "new objective", 1)+"\n### Base Branch\n\nrelease\n"); err != nil {
+		t.Fatal(err)
+	}
+	name := ".swarm/config.yaml"
+	file := filepath.Join(f.root, name)
+	config, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := strings.Replace(string(config), "default_gate: agent", "default_gate: human", 1)
+	if upstream == string(config) {
+		t.Fatal("fixture has no default agent gate")
+	}
+	upstream = strings.Replace(upstream, "default_agent: codex", "default_agent: claude", 1)
+	if err := os.WriteFile(file, []byte(upstream), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prGit(t, f.root, "add", name)
+	prGit(t, f.root, "commit", "-m", "upstream policy")
+	prGit(t, f.root, "push", "origin", "HEAD:refs/heads/main", "HEAD:refs/heads/release")
+	if err := os.WriteFile(file, []byte("tracker: unsupported-dirty-candidate\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(tr tracker.Tracker, args ...string) (string, error) {
+		return runPolicyRefreshFixture(f, tr, args...)
+	}
+	preview := func() policyRefreshOutput {
+		t.Helper()
+		out, err := run(recording, n, "--json")
+		var report policyRefreshOutput
+		if err != nil {
+			t.Fatalf("preview: %v: %s", err, out)
+		}
+		if err := json.Unmarshal([]byte(out), &report); err != nil {
+			t.Fatalf("preview JSON: %v: %s", err, out)
+		}
+		return report
+	}
+	before, rev, err := f.manager.Store().Load(ctx, issue.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := preview()
+	if report.Classification != "stale-approval" || report.Expect == "" || report.IssueRevision == "" ||
+		!report.TaskEdited || report.Approved.Gate != contract.GateAgent || report.Target.Gate != contract.GateHuman ||
+		report.Approved.Base == report.Target.Base || report.Approved.Policy == report.Target.Policy ||
+		report.Approved.Branch != "" || report.Target.Branch != "release" ||
+		report.Approved.Tree == report.Target.Tree || !reflect.DeepEqual(report.ChangedPaths, []string{name}) ||
+		len(report.ApprovedRoutes) != 4 || len(report.TargetRoutes) != 4 || report.ApprovedRoutes[2].Entry == report.TargetRoutes[2].Entry || report.Checkpoint != "none" {
+		t.Fatalf("unexpected diff: %+v", report)
+	}
+	text, err := run(recording, n)
+	if err != nil || !strings.Contains(text, "Plan gate: agent -> human") || !strings.Contains(text, "Expect: "+report.Expect) {
+		t.Fatalf("text diff: %v\n%s", err, text)
+	}
+
+	for _, attempt := range []struct {
+		tracker tracker.Tracker
+		args    []string
+	}{
+		{recording, []string{n, "--apply"}},
+		{recording, []string{n, "--expect", report.Expect}},
+		{recording, []string{n, "--apply", "--expect", report.Expect + "x"}},
+		{recording, []string{strconv.Itoa(other), "--apply", "--expect", report.Expect}},
+		{f.tracker.WithUser("outsider", "NONE"), []string{n, "--apply", "--expect", report.Expect}},
+		{recording, []string{n, "--apply", "--expect", report.Expect, "--fork"}},
+	} {
+		if output, err := run(attempt.tracker, attempt.args...); err == nil {
+			t.Fatalf("unsafe apply succeeded: %v: %s", attempt.args, output)
+		}
+	}
+	update, err := f.tracker.GetIssue(ctx, issue.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.tracker.UpdateIssueBody(ctx, issue.Number, update.Body+"\n<!-- revised -->\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(recording, n, "--apply", "--expect", report.Expect); !errors.Is(err, lease.ErrClaimFence) {
+		t.Fatalf("body edit was not fenced: %v", err)
+	}
+	report = preview()
+	prGit(t, f.root, "commit", "--allow-empty", "-m", "advance selected upstream branch")
+	prGit(t, f.root, "push", "origin", "HEAD:refs/heads/release")
+	if _, err := run(recording, n, "--apply", "--expect", report.Expect); !errors.Is(err, lease.ErrClaimFence) {
+		t.Fatalf("target change was not fenced: %v", err)
+	}
+	after, currentRev, err := f.manager.Store().Load(ctx, issue.Number)
+	if err != nil || !bytes.Equal(before, after) || rev != currentRev || recording.writes != 0 {
+		t.Fatalf("preview or refusal mutated state: %v, projection writes=%d", err, recording.writes)
+	}
+
+	report = preview()
+	text, err = run(recording, n, "--apply", "--expect", report.Expect)
+	if err != nil || !strings.Contains(text, "refreshed") {
+		t.Fatalf("apply: %v\n%s", err, text)
+	}
+	saved := f.state(t, issue.Number)
+	if saved.BaseSHA != report.Target.Base || saved.TaskDigest != report.Target.Task || saved.EffectiveGate != contract.GateHuman || saved.BaseBranch != "release" {
+		t.Fatalf("apply did not write expected approval: %+v", saved)
+	}
+	latest, err := f.tracker.GetIssue(ctx, issue.Number)
+	if err != nil || latest.Body != update.Body+"\n<!-- revised -->\n" || latest.Title != update.Title {
+		t.Fatalf("refresh changed issue contents: %+v %v", latest, err)
+	}
+}
+
+func TestPolicyRefreshInventory(t *testing.T) {
+	t.Parallel()
+	f := newCLIFixture(t)
+	ctx := context.Background()
+	setFixtureTracker(t, f.root, "github")
+	prGit(t, f.root, "add", ".swarm/config.yaml")
+	prGit(t, f.root, "commit", "-m", "configure GitHub tracker")
+	origin := policyRefreshCLIOrigin(t, f.root)
+	base := prGit(t, f.root, "rev-parse", "HEAD")
+	// Carry network-shaped Git operations to the bare fixture through Git's SSH
+	// frontend, without opening a network connection.
+	ssh := filepath.Join(t.TempDir(), "fixture-ssh")
+	script := "#!/bin/sh\nfor arg do last=$arg; done\ncase \"$last\" in\n" +
+		"  git-upload-pack\\ *) exec git upload-pack " + strconv.Quote(origin) + " ;;\n" +
+		"  git-receive-pack\\ *) exec git receive-pack " + strconv.Quote(origin) + " ;;\n" +
+		"  *) exit 1 ;;\nesac\n"
+	if err := os.WriteFile(ssh, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prGit(t, f.root, "config", "core.sshCommand", ssh)
+	prGit(t, f.root, "config", "ssh.variant", "simple")
+	prGit(t, f.root, "remote", "set-url", "origin", "git@github.com:octo/swarm.git")
+	store := trustedLedgerStore(t, f.root, "")
+	type fixtureRow struct {
+		kind, action string
+		issue        *tracker.Issue
+		state        *lease.IssueState
+		revision     string
+	}
+	rows := []fixtureRow{
+		{kind: "current", action: "no action required"},
+		{kind: "stale-approval", action: "swarm issue refresh %d"},
+		{kind: "active-claim", action: "swarm issue status %d"},
+		{kind: "stale-checkpoint", action: "swarm issue refresh %d"},
+		{kind: "merged-submission", action: "swarm issue reconcile %d"},
+		{kind: "unverifiable", action: "swarm issue status %d"},
+		{kind: "unverifiable", action: "swarm issue status %d"}, // spoofed PR
+	}
+	const pullURL = "https://github.com/octo/swarm/pull/"
+	for i := range rows {
+		row := &rows[i]
+		issue, err := f.tracker.CreateIssue(ctx, fmt.Sprintf("fixture %d", i), testPRRefreshWorkUnit, []string{"swarm:ready", "swarm:merged"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, err := f.manager.ApproveTask(ctx, issue.Number, "alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		row.issue, row.state = issue, state
+		if i > 0 {
+			row.action = fmt.Sprintf(row.action, issue.Number)
+		}
+	}
+	rows[1].state.Lease.Status, rows[1].state.Lease.ExpiresAt = "active", time.Now().Add(-time.Hour)
+	rows[2].state.Lease.Status, rows[2].state.Lease.ExpiresAt = "active", time.Now().Add(time.Hour)
+	rows[2].state.Lease.ClaimID = "still-running"
+	prGit(t, f.root, "switch", "-c", "task")
+	prGit(t, f.root, "commit", "--allow-empty", "-m", "checkpoint")
+	head := prGit(t, f.root, "rev-parse", "HEAD")
+	prGit(t, f.root, "push", "origin", "HEAD:refs/heads/task", "HEAD:"+store.Layout().CheckpointRef(rows[3].issue.Number, head))
+	rows[3].state.HeadSHA, rows[3].state.Branch = head, "task"
+	for i, number := range map[int]int{4: 40, 6: 60} {
+		row := &rows[i]
+		row.state.PRNumber, row.state.PRURL, row.state.Branch, row.state.HeadSHA = number, pullURL+strconv.Itoa(number), "task", head
+		row.state.Lease.Status, row.state.Lease.Phase = "completed", "submitted"
+		row.issue.State = "closed"
+	}
+	rows[5].state.BaseSHA = strings.Repeat("a", 40)
+	prGit(t, f.root, "switch", "main")
+	configPath := filepath.Join(f.root, ".swarm/config.yaml")
+	cfg, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newConfig := strings.Replace(string(cfg), "default_agent: codex", "default_agent: claude", 1)
+	if newConfig == string(cfg) {
+		t.Fatal("fixture lacks Codex default")
+	}
+	if err := os.WriteFile(configPath, []byte(newConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prGit(t, f.root, "add", ".swarm/config.yaml")
+	prGit(t, f.root, "commit", "-m", "committed route change")
+	prGit(t, f.root, "push", "origin", "HEAD:refs/heads/main")
+	target := prGit(t, f.root, "rev-parse", "HEAD")
+	rows[0].state, err = f.manager.ApproveTask(ctx, rows[0].issue.Number, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range rows {
+		row := &rows[i]
+		raw, err := json.Marshal(row.state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row.revision, err = store.CompareAndSwap(ctx, row.issue.Number, "", raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	forgedPolicy := strings.Replace(newConfig, "default_agent: claude", "default_agent: invalid-dirty-agent", 1)
+	if err := os.WriteFile(configPath, []byte(forgedPolicy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writes, forkRepo := 0, false
+	issueResponse := func(issue *tracker.Issue) map[string]any {
+		return map[string]any{
+			"number": issue.Number, "title": issue.Title, "body": issue.Body, "state": issue.State,
+			"author_association": "OWNER", "user": map[string]string{"login": "alice"},
+			"labels": []map[string]string{{"name": "swarm:ready"}, {"name": "swarm:merged"}},
+		}
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != "GET" {
+			writes++
+		}
+		encode := func(data any) { _ = json.NewEncoder(w).Encode(data) }
+		switch r.URL.Path {
+		case "/repos/octo/swarm":
+			encode(map[string]any{"full_name": "octo/swarm", "fork": forkRepo})
+		case "/user":
+			encode(map[string]string{"login": "alice", "type": "User"})
+		case "/repos/octo/swarm/collaborators/alice/permission":
+			encode(map[string]string{"permission": "write"})
+		case "/repos/octo/swarm/issues":
+			if r.URL.Query().Get("state") != "all" {
+				t.Errorf("inventory filtered out closed issues: %v", r.URL.Query())
+			}
+			list := []map[string]any{{"number": 90, "title": "Unrelated issue"}, {"number": 91, "pull_request": map[string]string{"url": "fixture"}}}
+			for i := len(rows) - 1; i >= 0; i-- {
+				list = append(list, issueResponse(rows[i].issue))
+			}
+			encode(list)
+		case "/repos/octo/swarm/pulls/40", "/repos/octo/swarm/pulls/60":
+			number, repo := 40, "octo/swarm"
+			if strings.HasSuffix(r.URL.Path, "/60") {
+				number, repo = 60, "fork/swarm"
+			}
+			encode(map[string]any{
+				"number": number, "html_url": pullURL + strconv.Itoa(number), "state": "closed", "merged": true,
+				"head": map[string]any{"ref": "task", "sha": head, "repo": map[string]string{"full_name": repo}},
+				"base": map[string]any{"ref": "main", "sha": base, "repo": map[string]string{"full_name": "octo/swarm"}},
+			})
+		case fmt.Sprintf("/repos/octo/swarm/issues/comments/%d", rows[3].state.ProjectionCommentID):
+			if r.Method != "PATCH" {
+				t.Errorf("unexpected comment method %s", r.Method)
+			}
+			encode(map[string]any{"id": 1003})
+		default:
+			for _, row := range rows {
+				path := "/repos/octo/swarm/issues/" + strconv.Itoa(row.issue.Number)
+				switch r.URL.Path {
+				case path:
+					encode(issueResponse(row.issue))
+					return
+				case path + "/comments":
+					if r.Method == "POST" {
+						encode(map[string]any{"id": 111})
+					} else {
+						encode([]map[string]any{{"id": 1, "body": "false merged and ready claim in a comment"}})
+					}
+					return
+				}
+			}
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	client, err := api.NewRESTClient(api.ClientOptions{Host: "github.com", AuthToken: "test-token", Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		resp := rec.Result()
+		resp.Request = req
+		return resp, nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tracker.NewGitHubTrackerWithClient("octo", "swarm", client)
+	run := func(args ...string) (string, error) {
+		cmd := f.command(&RootOptions{RepoRoot: f.root, githubTrackerFunc: func(string) (tracker.Tracker, error) { return tr, nil }})
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	refSnapshot := func() string { return prGit(t, origin, "for-each-ref", "--format=%(refname) %(objectname)") }
+	beforeRefs := refSnapshot()
+	out, err := run("repo", "policy-status", "--json")
+	if err != nil {
+		t.Fatalf("inventory: %v\n%s", err, out)
+	}
+	var report []policyRefreshOutput
+	if err := json.Unmarshal([]byte(out), &report); err != nil || len(report) != len(rows) {
+		t.Fatalf("inventory JSON: %v\n%s", err, out)
+	}
+	for i, got := range report {
+		want := rows[i]
+		t.Logf("issue %d %s at ledger %s, next %q", got.Issue, got.Classification, got.LedgerRevision, got.Action)
+		if got.Issue != want.issue.Number || got.Action != want.action || got.Classification != want.kind || got.LedgerRevision != want.revision {
+			t.Fatalf("row %d: %+v (want %d, %s, %s at %s)", i, got, want.issue.Number, want.kind, want.action, want.revision)
+		}
+	}
+	if report[0].Target.Base != target || report[1].Approved.Base != base ||
+		!reflect.DeepEqual(report[1].ChangedPaths, []string{".swarm/config.yaml"}) ||
+		len(report[1].ApprovedRoutes) != 4 || len(report[1].TargetRoutes) != 4 ||
+		report[1].ApprovedRoutes[2].Entry == report[1].TargetRoutes[2].Entry ||
+		report[3].CheckpointHead != head || !report[3].CheckpointRetained || report[4].PRStatus != "merged" ||
+		writes != 0 || refSnapshot() != beforeRefs {
+		t.Fatalf("unexpected inventory facts or mutation: %+v (writes=%d)", report, writes)
+	}
+	t.Logf("committed developer route %s -> %s", report[1].ApprovedRoutes[2].Entry, report[1].TargetRoutes[2].Entry)
+	n := strconv.Itoa(rows[3].issue.Number)
+	if _, err := run("issue", "refresh", strconv.Itoa(rows[4].issue.Number), "--apply", "--expect", report[3].Expect); !errors.Is(err, lease.ErrClaimFence) {
+		t.Fatalf("linked PR was not refused: %v", err)
+	}
+	forkRepo = true
+	if _, err := run("issue", "refresh", n); err == nil || !strings.Contains(err.Error(), "verified non-fork") {
+		t.Fatalf("fork repository admitted: %v", err)
+	}
+	forkRepo = false
+	out, err = run("issue", "refresh", n, "--apply", "--expect", report[3].Expect)
+	if err != nil || !strings.Contains(out, "refreshed") {
+		t.Fatalf("Git ledger apply: %v\n%s", err, out)
+	}
+	afterRefs := strings.Replace(beforeRefs, store.Layout().StateRef(rows[3].issue.Number)+" "+rows[3].revision, store.Layout().StateRef(rows[3].issue.Number)+" "+prGit(t, origin, "rev-parse", store.Layout().StateRef(rows[3].issue.Number)), 1)
+	if refSnapshot() != afterRefs || beforeRefs == afterRefs || writes != 1 {
+		t.Fatalf("refresh changed more than its ledger ref and projection: writes=%d", writes)
+	}
+	oldWrites := writes
+	out, err = run("issue", "refresh", n, "--apply", "--expect", report[3].Expect)
+	if err != nil || !strings.Contains(out, "unchanged") || writes != oldWrites || refSnapshot() != afterRefs {
+		t.Fatalf("Git ledger retry: %v\n%s", err, out)
+	}
+}
+
+const testPRRefreshWorkUnit = "### Objective\n\nRun the policy fixture\n\n### Constraints\n\n- Preserve checkpoints\n\n### Acceptance Criteria\n\n- Show status\n\n### Workflow\n\nfeature\n"

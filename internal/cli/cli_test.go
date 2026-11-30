@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -2493,31 +2494,212 @@ func TestNodeStoppedIssueOutput(t *testing.T) {
 	}
 }
 
+type nodeStopWatchOutput struct {
+	mu      sync.Mutex
+	output  bytes.Buffer
+	scanned int
+	stops   map[string]int
+	both    chan struct{}
+}
+
+func (o *nodeStopWatchOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	n, err := o.output.Write(p)
+	for {
+		line, _, complete := bytes.Cut(o.output.Bytes()[o.scanned:], []byte{'\n'})
+		if !complete {
+			break
+		}
+		o.scanned += len(line) + 1
+		prefix, _, ok := bytes.Cut(line, []byte("stopped: agent execution stopped"))
+		if !ok {
+			continue
+		}
+		key := string(prefix)
+		if count, tracked := o.stops[key]; tracked {
+			o.stops[key]++
+			if count == 0 {
+				both := true
+				for _, stops := range o.stops {
+					both = both && stops > 0
+				}
+				if both {
+					close(o.both)
+				}
+			}
+		}
+	}
+	return n, err
+}
+
+func (o *nodeStopWatchOutput) String() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.output.String()
+}
+
+type nodeStopWatchTracker struct {
+	tracker.Tracker
+	readyLabel string
+	stopped    <-chan struct{}
+	laterBatch chan struct{}
+	readyScans atomic.Int32
+}
+
+func (tr *nodeStopWatchTracker) ListIssues(ctx context.Context, filter tracker.IssueFilter) ([]*tracker.Issue, error) {
+	if filter.State == "open" && len(filter.Labels) == 1 && filter.Labels[0] == tr.readyLabel {
+		select {
+		case <-tr.stopped:
+			// Up to two scans can finish the original batch and two can
+			// belong to the next one. The fifth starts after a full later batch.
+			if tr.readyScans.Add(1) == 5 {
+				close(tr.laterBatch)
+			}
+		default:
+		}
+	}
+	return tr.Tracker.ListIssues(ctx, filter)
+}
+
 func TestNodeStopWatchAndConcurrency(t *testing.T) {
 	f := newCLIFixture(t)
-	for i := 0; i < 2; i++ {
+	var issues [2]int
+	out := &nodeStopWatchOutput{stops: make(map[string]int), both: make(chan struct{})}
+	for i := range issues {
 		n := f.create(t, "agent")
 		f.must(t, "issue", "approve", strconv.Itoa(n))
+		issues[i] = n
+		out.stops[fmt.Sprintf("octo/swarm #%d ", n)] = 0
 	}
-	f.resolverRunner = func(string, *contract.SwarmConfig, bool) (agent.Runner, error) { return &nodeFailingRunner{}, nil }
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	cmd := f.command(&RootOptions{RepoRoot: f.root, Repo: "octo/swarm"})
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
+	cfg, err := harness.LoadConfig(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &nodeStopWatchTracker{
+		Tracker: f.tracker, readyLabel: cfg.Security.ReadyLabel,
+		stopped: out.both, laterBatch: make(chan struct{}),
+	}
+
+	watchdog, stopWatchdog := context.WithTimeout(t.Context(), 45*time.Second)
+	defer stopWatchdog()
+	ctx, cancel := context.WithCancel(watchdog)
+	entered := make(chan struct{}, len(issues))
+	release := make(chan struct{})
+	var attempts atomic.Int32
+	f.resolverRunner = func(string, *contract.SwarmConfig, bool) (agent.Runner, error) {
+		return &nodeFailingRunner{beforeFailure: func() error {
+			if attempts.Add(1) <= int32(len(issues)) {
+				entered <- struct{}{}
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}}, nil
+	}
+
+	cmd := f.command(&RootOptions{RepoRoot: f.root, Repo: "octo/swarm", trackerOverride: tr})
+	cmd.SetOut(out)
+	cmd.SetErr(out)
 	cmd.SetArgs([]string{"node", "run", "--agent", "mock", "--concurrency", "2", "--watch", "--poll-interval", "5ms"})
-	err := cmd.ExecuteContext(ctx)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal(err, out.String())
+	done := make(chan struct{})
+	var runErr error
+	go func() {
+		runErr = cmd.ExecuteContext(ctx)
+		close(done)
+	}()
+
+	join := func() {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("node did not exit after cancellation; output:\n%s", out)
+		}
 	}
-	if strings.Count(out.String(), "stopped: agent execution stopped") != 2 {
-		t.Fatal(out.String())
+	defer func() {
+		cancel()
+		join()
+	}()
+	await := func(event <-chan struct{}, milestone string) {
+		t.Helper()
+		select {
+		case <-event:
+		case <-done:
+			t.Fatalf("node exited while waiting for %s: %v\n%s", milestone, runErr, out)
+		case <-watchdog.Done():
+			t.Fatalf("watchdog expired while waiting for %s: %v\n%s", milestone, watchdog.Err(), out)
+		}
 	}
-	for n := 1; n <= 2; n++ {
-		st := f.state(t, n)
-		if st.Lease.Status != "handoff" || st.Lease.NextPhase != "implement" || st.PRNumber != 0 {
-			t.Fatalf("%+v", st)
+
+	for range issues {
+		await(entered, "both developer entries")
+	}
+	readState := func(n int) *lease.IssueState {
+		t.Helper()
+		st, err := f.manager.GetCurrentState(watchdog, n)
+		if err != nil {
+			t.Fatalf("read issue #%d state: %v\n%s", n, err, out)
+		}
+		return st
+	}
+	var claims [len(issues)]string
+	for i, n := range issues {
+		st := readState(n)
+		if st.Lease.Status != "active" || st.Lease.ClaimID == "" {
+			t.Fatalf("issue #%d has no active claim at the developer gate: %+v", n, st.Lease)
+		}
+		claims[i] = st.Lease.ClaimID
+	}
+	// Hold both developers past the old three-second deadline to exercise slow work.
+	delay := time.NewTimer(3500 * time.Millisecond)
+	defer delay.Stop()
+	select {
+	case <-delay.C:
+	case <-done:
+		t.Fatalf("node exited while holding the developer gate: %v\n%s", runErr, out)
+	case <-watchdog.Done():
+		t.Fatalf("watchdog expired while holding the developer gate: %v\n%s", watchdog.Err(), out)
+	}
+	close(release)
+	await(out.both, "both recorded stops")
+	await(tr.laterBatch, "a subsequent watch batch")
+
+	checkHandoffs := func(when string) {
+		t.Helper()
+		for i, n := range issues {
+			st := readState(n)
+			if st.Lease.Status != "handoff" || st.Lease.NextPhase != "implement" ||
+				st.Lease.ClaimID != claims[i] || st.PRNumber != 0 {
+				t.Fatalf("issue #%d %s: want handoff to implement with claim %q and no PR, got lease %+v and PR %d\n%s",
+					n, when, claims[i], st.Lease, st.PRNumber, out)
+			}
+		}
+	}
+	checkHandoffs("before cancellation")
+	select {
+	case <-done:
+		t.Fatalf("node exited before explicit cancellation: %v\n%s", runErr, out)
+	default:
+	}
+	if watchdog.Err() != nil {
+		t.Fatalf("watchdog expired before explicit cancellation: %v\n%s", watchdog.Err(), out)
+	}
+	cancel()
+	join()
+	if !errors.Is(runErr, context.Canceled) {
+		t.Fatalf("node exit: want context.Canceled, got %v\n%s", runErr, out)
+	}
+	checkHandoffs("after cancellation")
+	if got := attempts.Load(); got != int32(len(issues)) {
+		t.Fatalf("developer attempts: want %d, got %d\n%s", len(issues), got, out)
+	}
+	for prefix, count := range out.stops {
+		if count != 1 {
+			t.Fatalf("stop records for %q: want 1, got %d\n%s", strings.TrimSpace(prefix), count, out)
 		}
 	}
 }

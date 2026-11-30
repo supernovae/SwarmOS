@@ -3598,3 +3598,149 @@ func TestAttemptDiagnosticDifferentOwner(t *testing.T) {
 		t.Fatalf("stale writer accepted: %v", err)
 	}
 }
+
+func TestVerifyDependenciesLocal(t *testing.T) {
+	m, local, dependent := testManager(t)
+	ctx := t.Context()
+	parent, err := local.CreateIssue(ctx, "Research delivered in #42", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wu := &contract.WorkUnit{IssueNumber: dependent.Number, DependsOn: []int{parent.Number}}
+	verify := func(want string) {
+		t.Helper()
+		err := m.VerifyDependencies(ctx, wu)
+		if want == "" {
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else if !errors.Is(err, ErrDependenciesUnmet) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("want %q, got %v", want, err)
+		}
+	}
+	ledger := filepath.Join(m.repoRoot, ".swarm", "coordination", fmt.Sprintf("issue-%d.json", parent.Number))
+	requireAbsent := func(t *testing.T, path string) {
+		t.Helper()
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s to be absent: %v", path, err)
+		}
+	}
+	requireAbsent(t, ledger)
+	requireAbsent(t, ledger+".lock")
+	verify("is open")
+	requireAbsent(t, ledger)
+	requireAbsent(t, ledger+".lock")
+	if err := local.CloseIssueCompleted(ctx, parent.Number); err != nil {
+		t.Fatal(err)
+	}
+	verify("")
+	requireAbsent(t, ledger)
+	requireAbsent(t, ledger+".lock")
+
+	t.Run("malformed ledger with completed closure", func(t *testing.T) {
+		const malformed = "{"
+		if err := os.WriteFile(ledger, []byte(malformed), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Remove(ledger); err != nil {
+				t.Error(err)
+			}
+		})
+		err := m.VerifyDependencies(ctx, wu)
+		want := fmt.Sprintf("issue #%d has unavailable ledger evidence", parent.Number)
+		if !errors.Is(err, ErrDependenciesUnmet) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("want %q wrapped in dependency refusal, got %v", want, err)
+		}
+		got, err := os.ReadFile(ledger)
+		if err != nil || string(got) != malformed {
+			t.Fatalf("malformed ledger changed: %q, %v", got, err)
+		}
+		requireAbsent(t, ledger+".lock")
+	})
+
+	// Seed tracker history directly when the local tracker has no command for it.
+	editHistory := func(change func(*tracker.Issue, map[int]*tracker.PullRequest)) {
+		t.Helper()
+		path := filepath.Join(m.repoRoot, ".swarm", "local-tracker", "state.json")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var state map[string]json.RawMessage
+		var issues map[int]*tracker.Issue
+		var prs map[int]*tracker.PullRequest
+		if err := json.Unmarshal(raw, &state); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(state["issues"], &issues); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(state["pull_requests"], &prs); err != nil {
+			t.Fatal(err)
+		}
+		change(issues[parent.Number], prs)
+		state["issues"], _ = json.Marshal(issues)
+		state["pull_requests"], _ = json.Marshal(prs)
+		raw, err = json.Marshal(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ reason, blocked string }{
+		{"", "unknown completion history"},
+		{"unrecognized", "unknown completion history"},
+		{"not_planned", "closed without completion"},
+		{"duplicate", "closed without completion"},
+	} {
+		editHistory(func(issue *tracker.Issue, _ map[int]*tracker.PullRequest) { issue.StateReason = tc.reason })
+		verify(tc.blocked)
+	}
+	if err := local.CloseIssueCompleted(ctx, parent.Number); err != nil {
+		t.Fatal(err)
+	}
+	write := func(rev string, st IssueState) string {
+		t.Helper()
+		raw, err := marshalCoordinatorState(&st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rev, err = m.store.CompareAndSwap(ctx, parent.Number, rev, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rev
+	}
+	st := IssueState{Lease: contract.Lease{IssueNumber: parent.Number, Status: "draft"}}
+	rev := write("", st)
+	verify("")
+	branch, err := fixtureGitCommand(t, "-C", m.repoRoot, "branch", "--show-current").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := strings.TrimSpace(string(branch))
+	if out, err := fixtureGitCommand(t, "-C", m.repoRoot, "branch", "delivered").CombinedOutput(); err != nil {
+		t.Fatalf("create fully merged branch: %s %v", out, err)
+	}
+	pr, err := local.CreateDraftPR(ctx, tracker.DraftPRRequest{IssueNumber: parent.Number, Head: "delivered", Base: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pr.HeadSHA == "" || pr.HeadSHA != pr.BaseSHA {
+		t.Fatalf("fixture needs a branch already contained in its base: %+v", pr)
+	}
+	st.PRNumber, st.PRURL, st.Branch, st.BaseBranch, st.SubmittedHeadSHA = pr.Number, pr.HTMLURL, pr.Head, pr.Base, pr.HeadSHA
+	st.Lease.Status, st.Lease.Phase = "completed", "submitted"
+	write(rev, st)
+	verify("(open)")
+	editHistory(func(issue *tracker.Issue, prs map[int]*tracker.PullRequest) {
+		issue.StateReason = "not_planned"
+		now := time.Now().UTC()
+		p := prs[pr.Number]
+		p.State, p.Merged, p.Draft, p.MergedAt, p.MergeCommitSHA = "closed", true, false, &now, pr.HeadSHA
+	})
+	verify("")
+}

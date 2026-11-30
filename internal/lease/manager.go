@@ -32,7 +32,7 @@ var (
 	ErrClaimRaceLost     = errors.New("claim race lost to a concurrent claimant")
 	ErrNoActiveLease     = errors.New("no active lease found for issue")
 	ErrMaxRenewals       = errors.New("maximum lease renewals reached")
-	ErrDependenciesUnmet = errors.New("prerequisite depends_on issues are not merged or closed")
+	ErrDependenciesUnmet = errors.New("prerequisite completion is unverified")
 	ErrStoreUnconfigured = errors.New("coordination store is not configured")
 	ErrClaimFence        = errors.New("claim token is absent, stale, or expired")
 	ErrApprovalRequired  = errors.New("task approval is missing or stale")
@@ -622,16 +622,80 @@ func checkHumanReviewer(sec contract.SecurityConfig, st *IssueState, actor strin
 
 func (m *Manager) VerifyDependencies(ctx context.Context, wu *contract.WorkUnit) error {
 	for _, n := range wu.DependsOn {
-		if n == wu.IssueNumber {
-			continue
+		reason := m.dependencyBlockReason(ctx, wu.IssueNumber, n)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		iss, err := m.tracker.GetIssue(ctx, n)
-		if err != nil || !strings.EqualFold(iss.State, "closed") {
-			return fmt.Errorf("%w: issue #%d", ErrDependenciesUnmet, n)
+		if reason != "" {
+			return fmt.Errorf("%w: issue #%d %s. To remove an obsolete edge, run swarm issue edit %d --depends-on= (or supply the full replacement list), then swarm issue approve %d", ErrDependenciesUnmet, n, reason, wu.IssueNumber, wu.IssueNumber)
 		}
 	}
-	return nil
+	return ctx.Err()
 }
+
+func (m *Manager) dependencyBlockReason(ctx context.Context, dependent, n int) string {
+	if ctx.Err() != nil {
+		return ""
+	}
+	if n == dependent {
+		return "references itself as a prerequisite"
+	}
+	issue, err := m.tracker.GetIssue(ctx, n)
+	if err != nil || issue == nil || issue.Number != n || issue.IsPullRequest {
+		return "has unavailable or invalid issue evidence. Verify the issue number and tracker access, then retry"
+	}
+	if ctx.Err() != nil {
+		return ""
+	}
+	st, _, err := m.readIssueState(ctx, n, true)
+	if err != nil && !errors.Is(err, coordination.ErrNotFound) {
+		var archived *coordination.ArchivedError
+		if errors.As(err, &archived) {
+			return fmt.Sprintf("has archived ledger evidence. Ask a maintainer to run swarm repo archive restore %d --apply, then retry", n)
+		}
+		return "has unavailable ledger evidence. Verify ledger access and state, then retry"
+	}
+	if ctx.Err() != nil {
+		return ""
+	}
+	if st != nil && (st.PRNumber != 0 || st.PRURL != "" || st.SubmittedHeadSHA != "" ||
+		st.PROutcome != nil || st.PRRevision != nil || st.Lease.Phase == "submitted") {
+		return m.submissionDependencyBlockReason(ctx, st)
+	}
+	if strings.EqualFold(issue.State, "open") {
+		return "is open. Complete the prerequisite first"
+	}
+	if strings.EqualFold(issue.State, "closed") {
+		switch strings.ToLower(issue.StateReason) {
+		case "completed":
+			return ""
+		case "not_planned", "duplicate":
+			return "was closed without completion. Confirm whether another issue delivered the work"
+		}
+	}
+	return "has unknown completion history. Verify delivery and use GitHub's Completed closure for finished non-PR work"
+}
+
+func (m *Manager) submissionDependencyBlockReason(ctx context.Context, st *IssueState) string {
+	if st.PRNumber <= 0 || st.PRURL == "" || st.Branch == "" {
+		return "has incomplete submission identity. Ask a maintainer to verify the recorded submission"
+	}
+	outcome, err := m.observeSubmission(ctx, st)
+	if err != nil {
+		return "has unavailable or inconsistent PR evidence. Verify the recorded PR and tracker access, then retry"
+	}
+	if outcome.Status != "merged" {
+		return fmt.Sprintf("has a recorded PR #%d (%s). Deliver the recorded submission", outcome.Number, outcome.Status)
+	}
+	if outcome.MergeCommitSHA == "" || outcome.MergedAt == nil || outcome.MergedAt.IsZero() ||
+		outcome.SubmittedHeadSHA == "" || outcome.FinalHeadSHA != outcome.SubmittedHeadSHA ||
+		outcome.TargetBranch == "" || (st.BaseBranch != "" && st.BaseBranch != outcome.TargetBranch) ||
+		(st.PROutcome != nil && st.PROutcome.TargetBranch != "" && st.PROutcome.TargetBranch != outcome.TargetBranch) {
+		return "has incomplete or inconsistent merge evidence. Verify the merge receipt, submitted head, and target branch"
+	}
+	return ""
+}
+
 func (m *Manager) load(ctx context.Context, n int) (*IssueState, string, error) {
 	st, rev, err := m.loadReadOnly(ctx, n)
 	if err == nil && st.Cleanup != nil {
@@ -641,6 +705,10 @@ func (m *Manager) load(ctx context.Context, n int) (*IssueState, string, error) 
 }
 
 func (m *Manager) loadReadOnly(ctx context.Context, n int) (*IssueState, string, error) {
+	return m.readIssueState(ctx, n, false)
+}
+
+func (m *Manager) readIssueState(ctx context.Context, n int, prerequisite bool) (*IssueState, string, error) {
 	defer progress.Begin(ctx, progress.OpStateRead, time.Now())()
 	if m.configErr != nil {
 		return nil, "", m.configErr
@@ -648,7 +716,12 @@ func (m *Manager) loadReadOnly(ctx context.Context, n int) (*IssueState, string,
 	if m.store == nil {
 		return nil, "", ErrStoreUnconfigured
 	}
-	b, rev, err := m.store.Load(ctx, n)
+	load := m.store.Load
+	if local, ok := m.store.(*coordination.FileStore); ok && prerequisite {
+		// Inspect the atomically replaced ledger without creating a lock.
+		load = local.LoadCheckpointPreview
+	}
+	b, rev, err := load(ctx, n)
 	if err != nil {
 		return nil, "", err
 	}

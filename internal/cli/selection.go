@@ -196,6 +196,7 @@ func pullNextReadyIssueResolved(ctx context.Context, cmd *cobra.Command, rootOpt
 			}
 			if err := mgr.VerifyDependencies(ctx, wu); err != nil {
 				if errors.Is(err, lease.ErrDependenciesUnmet) {
+					block(err, issue.Number, target.Repo, target.Path, target.Backend)
 					continue
 				}
 				return nil, err

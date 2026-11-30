@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -851,5 +852,97 @@ func TestIssueEditDryRunRecordedBranch(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestIssueEditDependencyReapproval(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+			f, dependent, recorder := newEditFixture(t)
+			ctx := t.Context()
+			old, err := f.tracker.CreateIssue(ctx, "Obsolete prerequisite", "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done, err := f.tracker.CreateIssue(ctx, "Completed prerequisite", "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.tracker.CloseIssueCompleted(ctx, done.Number); err != nil {
+				t.Fatal(err)
+			}
+			done, err = f.tracker.GetIssue(ctx, done.Number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			number := strconv.Itoa(dependent.Number)
+			if out, err := runEdit(f, recorder, time.Now(), number, fmt.Sprintf("--depends-on=%d", old.Number)); err != nil {
+				t.Fatalf("set dependency: %v %s", err, out)
+			}
+			f.must(t, "issue", "approve", number)
+			before := f.state(t, dependent.Number)
+			updated, err := f.tracker.GetIssue(ctx, dependent.Number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.tracker.UpdateIssueBody(ctx, dependent.Number, strings.Replace(updated.Body, "old objective", "stale objective", 1)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.manager.Acquire(ctx, dependent.Number, "alice", "mock", "plan", time.Hour, 1); !errors.Is(err, lease.ErrDependenciesUnmet) {
+				t.Fatalf("original dependency should block: %v", err)
+			}
+			flag := "--depends-on="
+			var want []int
+			if replace {
+				flag += strconv.Itoa(done.Number)
+				want = []int{done.Number}
+			}
+			recorder.writes = 0
+			if out, err := runEdit(f, recorder, time.Now(), number, flag); err != nil {
+				t.Fatalf("edit dependency: %v %s", err, out)
+			}
+			current, err := f.tracker.GetIssue(ctx, dependent.Number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wu, err := contract.ParseWorkUnitFromIssue(current.Number, current.Title, current.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(wu.DependsOn, want) || slices.Contains(current.Labels, "swarm:ready") || recorder.writes != 3 {
+				t.Fatalf("edited dependencies=%v labels=%v writes=%d", wu.DependsOn, current.Labels, recorder.writes)
+			}
+			if got := f.state(t, dependent.Number); !reflect.DeepEqual(before, got) {
+				t.Fatal("edit changed the approval ledger")
+			}
+			if err := f.tracker.AddLabels(ctx, dependent.Number, []string{"swarm:ready"}); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(f.root, ".swarm", "local-tracker", "state.json")
+			trackerBefore, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.manager.Acquire(ctx, dependent.Number, "alice", "mock", "plan", time.Hour, 1); !errors.Is(err, lease.ErrApprovalRequired) {
+				t.Fatalf("ready label restored a stale approval: %v", err)
+			}
+			trackerAfter, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(trackerBefore, trackerAfter) || !reflect.DeepEqual(before, f.state(t, dependent.Number)) {
+				t.Fatalf("rejected claim changed tracker or ledger: %v", err)
+			}
+			f.must(t, "issue", "approve", number)
+			if got := f.state(t, dependent.Number); got.TaskDigest != contract.DigestWorkUnit(wu) {
+				t.Fatalf("approval digest: %s", got.TaskDigest)
+			}
+			if _, err := f.manager.Acquire(ctx, dependent.Number, "alice", "mock", "plan", time.Hour, 1); err != nil {
+				t.Fatal(err)
+			}
+			for _, issue := range []*tracker.Issue{old, done} {
+				got, err := f.tracker.GetIssue(ctx, issue.Number)
+				if err != nil || !reflect.DeepEqual(got, issue) {
+					t.Fatalf("prerequisite #%d changed: %v", issue.Number, err)
+				}
+			}
+		})
 	}
 }

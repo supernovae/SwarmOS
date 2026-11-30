@@ -191,7 +191,7 @@ func (m *Manager) DecompositionParent(ctx context.Context, n int) (int, error) {
 		return 0, err
 	}
 	parent := 0
-	if wu, parseErr := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body); parseErr == nil {
+	if wu, parseErr := m.LoadWorkUnit(ctx, issue); parseErr == nil {
 		parent = wu.ParentIssue
 	}
 	if parent == 0 {

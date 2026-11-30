@@ -30,17 +30,18 @@ import (
 )
 
 type ProjectPlanOptions struct {
-	RepoRoot     string
-	Epic         bool      // opt in to organization Epic issue type
-	FromFile     string    // path to markdown/YAML project roadmap or plan
-	ScanOpen     bool      // scan and sense-make open tracker issues
-	Normalize    bool      // when ScanOpen && Apply, rewrite raw open issues into structured WorkUnit markdown and label swarm:draft
-	AgentName    string    // optional agent to draft/enrich plan; deterministic analyzer when empty or mock
-	Apply        bool      // create/update draft WorkUnit issues, apply triage labels, or post sense-making report on tracker
-	Ready        bool      // when Apply is true, also approve created/normalized WorkUnits (requires maintainer auth)
-	PublishIssue int       // optional tracking issue number to post the sense-making & goal attestation report to
-	StaleDays    int       // with ScanOpen, days without activity before an issue lands in the quiet lane; 0 disables
-	Now          time.Time // clock for quiet-day math; zero means time.Now
+	Revision, ExpectPreview string
+	RepoRoot                string
+	Epic                    bool      // opt in to organization Epic issue type
+	FromFile                string    // path to markdown/YAML project roadmap or plan
+	ScanOpen                bool      // scan and sense-make open tracker issues
+	Normalize               bool      // when ScanOpen && Apply, rewrite raw open issues into structured WorkUnit markdown and label swarm:draft
+	AgentName               string    // optional agent to draft/enrich plan; deterministic analyzer when empty or mock
+	Apply                   bool      // create/update draft WorkUnit issues, apply triage labels, or post sense-making report on tracker
+	Ready                   bool      // when Apply is true, also approve created/normalized WorkUnits (requires maintainer auth)
+	PublishIssue            int       // optional tracking issue number to post the sense-making & goal attestation report to
+	StaleDays               int       // with ScanOpen, days without activity before an issue lands in the quiet lane; 0 disables
+	Now                     time.Time // clock for quiet-day math; zero means time.Now
 }
 
 type IssueSenseItem struct {
@@ -66,9 +67,10 @@ type IssueSenseItem struct {
 	DuplicateOf         int               `yaml:"duplicate_of,omitempty" json:"duplicate_of,omitempty"`
 	Lane                string            `yaml:"lane,omitempty" json:"lane,omitempty"`
 
-	labels          []string           // labels on the issue when scanned
-	originalBody    string             // body before any normalization
-	SuggestedUpdate *contract.WorkUnit `yaml:"suggested_work_unit,omitempty" json:"suggested_work_unit,omitempty"`
+	labels           []string // labels on the issue when scanned
+	originalBody     string   // body before any normalization
+	preserveContract bool
+	SuggestedUpdate  *contract.WorkUnit `yaml:"suggested_work_unit,omitempty" json:"suggested_work_unit,omitempty"`
 }
 
 type parentChildStatus string
@@ -134,6 +136,10 @@ type parentRollup struct {
 }
 
 type ProjectPlanReport struct {
+	Revision       string         `yaml:"revision,omitempty" json:"revision,omitempty"`
+	PreviewDigest  string         `yaml:"preview_digest,omitempty" json:"preview_digest,omitempty"`
+	RevisionDeltas []RoadmapDelta `yaml:"revision_deltas,omitempty" json:"revision_deltas,omitempty"`
+
 	ParentRollups   []parentRollup            `yaml:"parent_rollups,omitempty" json:"parent_rollups,omitempty"`
 	Warnings        []string                  `yaml:"warnings,omitempty" json:"warnings,omitempty"`
 	Mode            string                    `yaml:"mode" json:"mode"` // "from-plan" or "backlog-scan"
@@ -212,6 +218,12 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 	if root == "" {
 		root = "."
 	}
+	if opts.Revision != "" {
+		return e.runRoadmapRevision(ctx, root, opts)
+	}
+	if opts.ExpectPreview != "" {
+		return nil, fmt.Errorf("--expect-preview requires --revision")
+	}
 	if opts.FromFile == "" && !opts.ScanOpen {
 		return nil, fmt.Errorf("specify --from <file> to decompose a project plan or --scan to sense-make open issues")
 	}
@@ -253,16 +265,16 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 		if err != nil {
 			return nil, err
 		}
-		units := parsed.units
+		units := parsed.Units
 		if len(units) == 0 {
 			return nil, fmt.Errorf("no WorkUnit tasks found in %s", opts.FromFile)
 		}
-		if err := validateRoadmapUnits(opts.FromFile, units); err != nil {
+		if err := contract.ValidateRoadmapUnits(opts.FromFile, units); err != nil {
 			return nil, err
 		}
 
-		epicTitle := deriveRoadmapEpicTitle(absSource, parsed.rawSource, parsed.isYAML)
-		epicBodyBeforeMarker := formatRoadmapEpicBody(parsed.rawSource, parsed.isYAML)
+		epicTitle := deriveRoadmapEpicTitle(absSource, parsed.Source, parsed.YAML)
+		epicBodyBeforeMarker := formatRoadmapEpicBody(parsed.Source, parsed.YAML)
 
 		if opts.Apply {
 			if err := e.applyRoadmapEpicAndChildren(ctx, opts, relSourceSlash, epicTitle, epicBodyBeforeMarker, units, report); err != nil {
@@ -316,20 +328,29 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 			continue
 		}
 		tps := extractTouchpoints(root, iss.Title+"\n"+iss.Body)
-		wu, parseErr := contract.ParseWorkUnitFromIssueWithRoot(iss.Number, iss.Title, iss.Body, root)
+		state, _, stateErr := e.LeaseManager.RoadmapState(ctx, iss.Number)
+		bound := state != nil && (state.Roadmap != nil || state.RoadmapPending != "")
+		if stateErr != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("issue #%d authoritative state unavailable: %v", iss.Number, stateErr))
+		}
+		wu, parseErr := e.LeaseManager.ResolveWorkUnit(ctx, state, iss)
 		if parseErr == nil && wu != nil {
 			tps = extractTouchpoints(root, wu.Title+"\n"+wu.Objective+"\n"+strings.Join(wu.Acceptance, "\n"))
 		}
 		item := IssueSenseItem{
-			IssueNumber:  iss.Number,
-			Title:        iss.Title,
-			Touchpoints:  tps,
-			QuietDays:    quietDays(now, iss.UpdatedAt, iss.CreatedAt),
-			labels:       iss.Labels,
-			originalBody: iss.Body,
+			IssueNumber:      iss.Number,
+			Title:            iss.Title,
+			Touchpoints:      tps,
+			QuietDays:        quietDays(now, iss.UpdatedAt, iss.CreatedAt),
+			labels:           iss.Labels,
+			originalBody:     iss.Body,
+			preserveContract: bound || stateErr != nil,
 		}
 		dimensionIn := DimensionInput{Title: iss.Title, Touchpoints: tps}
-		if parseErr != nil {
+		if parseErr != nil && item.preserveContract {
+			item.GoalAlignment = "NEEDS_SCOPE"
+			item.SafetyNotes = append(item.SafetyNotes, parseErr.Error())
+		} else if parseErr != nil {
 			suggested := synthesizeWorkUnitFromRawIssue(iss, defaultConstraints, cfg)
 			dimensionIn.Objective, dimensionIn.Workflow = suggested.Objective, suggested.Workflow
 			if strings.TrimSpace(contract.StripHTMLComments(iss.Body)) != "" {
@@ -355,8 +376,7 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 			item.Gate = wu.Gate
 			item.DependsOn = wu.DependsOn
 			dimensionIn.Objective, dimensionIn.Acceptance, dimensionIn.Workflow, dimensionIn.DependsOn = wu.Objective, wu.Acceptance, wu.Workflow, wu.DependsOn
-			st, stErr := e.LeaseManager.GetCurrentState(ctx, iss.Number)
-			if stErr == nil && st != nil && st.TaskDigest == contract.DigestWorkUnit(wu) && st.PolicyDigest == policyDigest && slices.Contains(iss.Labels, readyLabel) {
+			if stateErr == nil && lease.TaskApprovalCurrent(state, wu, cfg) && state.PolicyDigest == policyDigest && slices.Contains(iss.Labels, readyLabel) {
 				item.Approved = true
 			}
 			item.GoalAlignment = "PASS"
@@ -427,7 +447,7 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 		}
 		for i := range items {
 			item := &items[i]
-			if opts.Normalize && !item.ValidWorkUnit && item.SuggestedUpdate != nil {
+			if opts.Normalize && !item.preserveContract && !item.ValidWorkUnit && item.SuggestedUpdate != nil {
 				body := preserveOriginalReport(contract.FormatIssueMarkdown(item.SuggestedUpdate), item.originalBody)
 				if _, err := e.Tracker.UpdateIssueBody(ctx, item.IssueNumber, body); err != nil {
 					return nil, err
@@ -444,7 +464,7 @@ func (e *Engine) RunProjectPlan(ctx context.Context, opts ProjectPlanOptions) (*
 			if item.RecommendedLabel != "" && !slices.Contains(item.labels, item.RecommendedLabel) {
 				_ = e.Tracker.AddLabels(ctx, item.IssueNumber, []string{item.RecommendedLabel})
 			}
-			if opts.Ready && item.ValidWorkUnit && item.RecommendedLabel != "swarm:blocked" && !item.Approved {
+			if opts.Ready && !item.preserveContract && item.ValidWorkUnit && item.RecommendedLabel != "swarm:blocked" && !item.Approved {
 				if _, err := e.LeaseManager.ApproveTask(ctx, item.IssueNumber, owner); err != nil {
 					return nil, fmt.Errorf("approve issue #%d: %w", item.IssueNumber, err)
 				}
@@ -720,12 +740,6 @@ func loadGoalsAndRules(root string) (string, []string) {
 	return hex.EncodeToString(h.Sum(nil)), constraints
 }
 
-type parsedRoadmap struct {
-	rawSource string
-	isYAML    bool
-	units     []contract.WorkUnit
-}
-
 func canonicalizePlanSource(root, fromFile string) (absRoot, absSource, relSlash string, inRepo bool, err error) {
 	absRoot, err = filepath.Abs(root)
 	if err != nil {
@@ -758,7 +772,7 @@ func canonicalizePlanSource(root, fromFile string) (absRoot, absSource, relSlash
 	return absRoot, absSource, relSlash, inRepo, nil
 }
 
-func (e *Engine) parseOrSynthesizeRoadmap(ctx context.Context, root, absSource, displayPath, agentName string, defaultConstraints []string, cfg *contract.SwarmConfig) (*parsedRoadmap, error) {
+func (e *Engine) parseOrSynthesizeRoadmap(ctx context.Context, root, absSource, displayPath, agentName string, defaultConstraints []string, cfg *contract.SwarmConfig) (*contract.Roadmap, error) {
 	data, err := os.ReadFile(absSource)
 	if err != nil {
 		return nil, fmt.Errorf("read plan file %q: %w", displayPath, err)
@@ -806,514 +820,7 @@ func (e *Engine) parseOrSynthesizeRoadmap(ctx context.Context, root, absSource, 
 		raw = string(synthBytes)
 	}
 
-	defaultGate := contract.GateAgent
-	if cfg != nil && cfg.DefaultGate != "" {
-		defaultGate = cfg.DefaultGate
-	}
-
-	// 1. Try YAML list or wrapper struct
-	ext := strings.ToLower(filepath.Ext(absSource))
-	trimmedRaw := strings.TrimSpace(raw)
-	looksLikeYAML := ext == ".yaml" || ext == ".yml" ||
-		strings.HasPrefix(trimmedRaw, "- ") ||
-		strings.HasPrefix(trimmedRaw, "work_units:") ||
-		strings.HasPrefix(trimmedRaw, "tasks:") ||
-		strings.HasPrefix(trimmedRaw, "subtasks:")
-	if looksLikeYAML {
-		if err := rejectNullRoadmapWrites(raw); err != nil {
-			return nil, fmt.Errorf("parse YAML roadmap %s: %w", displayPath, err)
-		}
-		var list []contract.WorkUnit
-		listErr := yaml.Unmarshal([]byte(raw), &list)
-		if listErr == nil && len(list) > 0 && (list[0].Title != "" || list[0].Objective != "" || list[0].ID != "") {
-			return &parsedRoadmap{
-				rawSource: rawSource,
-				isYAML:    ext == ".yaml" || ext == ".yml" || !strings.Contains(rawSource, "\n## "),
-				units:     normalizeProposedUnits(list, defaultConstraints, defaultGate, true),
-			}, nil
-		}
-		var wrapper struct {
-			WorkUnits []contract.WorkUnit `yaml:"work_units"`
-			Tasks     []contract.WorkUnit `yaml:"tasks"`
-			Subtasks  []contract.WorkUnit `yaml:"subtasks"`
-		}
-		wrapErr := yaml.Unmarshal([]byte(raw), &wrapper)
-		for _, err := range []error{listErr, wrapErr} {
-			if errors.Is(err, contract.ErrExpectedWrites) {
-				return nil, fmt.Errorf("parse YAML roadmap %s: %w", displayPath, err)
-			}
-		}
-		if wrapErr == nil {
-			combined := append(append(wrapper.WorkUnits, wrapper.Tasks...), wrapper.Subtasks...)
-			if len(combined) > 0 {
-				return &parsedRoadmap{
-					rawSource: rawSource,
-					isYAML:    ext == ".yaml" || ext == ".yml" || !strings.Contains(rawSource, "\n## "),
-					units:     normalizeProposedUnits(combined, defaultConstraints, defaultGate, true),
-				}, nil
-			}
-		}
-		if ext == ".yaml" || ext == ".yml" {
-			if listErr != nil {
-				return nil, fmt.Errorf("parse YAML roadmap %s: %w", displayPath, listErr)
-			}
-			if wrapErr != nil {
-				return nil, fmt.Errorf("parse YAML roadmap %s: %w", displayPath, wrapErr)
-			}
-			return nil, fmt.Errorf("no WorkUnit tasks found in YAML roadmap %s", displayPath)
-		}
-	}
-
-	// 2. Parse Markdown roadmap sections (## <Task Title>)
-	units, err := parseMarkdownRoadmap(raw, displayPath, defaultConstraints, defaultGate)
-	if err != nil {
-		return nil, err
-	}
-	return &parsedRoadmap{
-		rawSource: rawSource,
-		isYAML:    false,
-		units:     units,
-	}, nil
-}
-
-func normalizeProposedUnits(units []contract.WorkUnit, defaultConstraints []string, defaultGate contract.GateMode, isYAML bool) []contract.WorkUnit {
-	out := make([]contract.WorkUnit, 0, len(units))
-	for _, u := range units {
-		u.Title = strings.TrimSpace(u.Title)
-		u.Objective = strings.TrimSpace(u.Objective)
-		u.ID = strings.TrimSpace(u.ID)
-		if u.Title == "" && u.Objective != "" {
-			u.Title = truncateStr(u.Objective, 60)
-		}
-		if u.Objective == "" {
-			u.Objective = u.Title
-		}
-		if isYAML {
-			if u.ID == "" && u.Title != "" {
-				u.ID = workspace.Slugify(u.Title)
-			}
-		} else if u.Title != "" {
-			u.ID = "PLAN-" + workspace.Slugify(u.Title)
-		}
-		if len(u.Constraints) == 0 {
-			u.Constraints = append([]string(nil), defaultConstraints...)
-		} else {
-			var cleanConstraints []string
-			for _, c := range u.Constraints {
-				if tc := strings.TrimSpace(c); tc != "" {
-					cleanConstraints = append(cleanConstraints, tc)
-				}
-			}
-			u.Constraints = cleanConstraints
-		}
-		var cleanAcceptance []string
-		for _, a := range u.Acceptance {
-			if ta := strings.TrimSpace(a); ta != "" {
-				cleanAcceptance = append(cleanAcceptance, ta)
-			}
-		}
-		u.Acceptance = cleanAcceptance
-		if u.Workflow == "" {
-			u.Workflow = inferWorkflowFromText(u.Title + " " + u.Objective)
-		}
-		if u.Gate == "" {
-			u.Gate = defaultGate
-		}
-		u.IssueNumber = 0
-		u.ParentIssue = 0
-		out = append(out, u)
-	}
-	return out
-}
-
-// Check the YAML nodes before decoding, which treats null and omitted slices alike.
-func rejectNullRoadmapWrites(raw string) error {
-	var root yaml.Node
-	if err := yaml.Unmarshal([]byte(raw), &root); err != nil {
-		// Let the existing roadmap parser handle malformed YAML and Markdown fallback.
-		return nil
-	}
-
-	visited := make(map[*yaml.Node]bool)
-	var check func(*yaml.Node) error
-	check = func(node *yaml.Node) error {
-		if visited[node] {
-			return nil
-		}
-		visited[node] = true
-		switch node.Kind {
-		case yaml.DocumentNode, yaml.SequenceNode:
-			for _, child := range node.Content {
-				if err := check(child); err != nil {
-					return err
-				}
-			}
-		case yaml.AliasNode:
-			return check(node.Alias)
-		case yaml.MappingNode:
-			for i := 0; i < len(node.Content); i += 2 {
-				key, value := node.Content[i], node.Content[i+1]
-				switch key.Value {
-				case "expected_writes":
-					if value.ShortTag() == "!!null" {
-						return fmt.Errorf("expected_writes must be a list, got null at line %d", value.Line)
-					}
-				case "work_units", "tasks", "subtasks", "<<":
-					if err := check(value); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		return nil
-	}
-	return check(&root)
-}
-
-var positiveDepTokenRegex = regexp.MustCompile(`^#?([1-9]\d*)$`)
-
-func parseRoadmapDepTokens(rawVal string, allowEmpty bool) ([]int, error) {
-	cleaned := strings.TrimSpace(rawVal)
-	for _, p := range []string{"- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "- ", "* "} {
-		if strings.HasPrefix(cleaned, p) {
-			cleaned = strings.TrimSpace(strings.TrimPrefix(cleaned, p))
-			break
-		}
-	}
-	if cleaned == "" {
-		if allowEmpty {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("empty depends_on directive")
-	}
-	if strings.EqualFold(cleaned, "none") || strings.EqualFold(cleaned, "_no response_") {
-		return nil, nil
-	}
-	normalized := strings.ReplaceAll(cleaned, ",", " ")
-	fields := strings.Fields(normalized)
-	if len(fields) == 0 {
-		if allowEmpty {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("empty depends_on directive")
-	}
-	var deps []int
-	for _, tok := range fields {
-		if strings.EqualFold(tok, "step") || strings.EqualFold(tok, "issue") {
-			continue
-		}
-		m := positiveDepTokenRegex.FindStringSubmatch(tok)
-		if len(m) != 2 {
-			return nil, fmt.Errorf("malformed depends_on reference %q", tok)
-		}
-		n, err := strconv.Atoi(m[1])
-		if err != nil || n <= 0 {
-			return nil, fmt.Errorf("malformed depends_on reference %q", tok)
-		}
-		deps = append(deps, n)
-	}
-	if len(deps) == 0 {
-		return nil, fmt.Errorf("malformed depends_on reference %q", rawVal)
-	}
-	return deps, nil
-}
-
-var roadmapYAMLFence = regexp.MustCompile("(?m)^[ \t]*```yaml[ \t]*\n([\\s\\S]*?)^[ \t]*```[ \t]*$")
-
-func parseMarkdownRoadmap(raw, sourcePath string, defaultConstraints []string, defaultGate contract.GateMode) ([]contract.WorkUnit, error) {
-	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
-	type section struct {
-		title string
-		lines []string
-	}
-	var sections []section
-	var current *section
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "## ") && !strings.HasPrefix(trimmed, "### ") {
-			title := strings.TrimSpace(strings.TrimPrefix(trimmed, "## "))
-			if title == "" {
-				return nil, fmt.Errorf("%s: empty '##' task heading", sourcePath)
-			}
-			sections = append(sections, section{title: title})
-			current = &sections[len(sections)-1]
-			continue
-		}
-		if trimmed == "##" {
-			return nil, fmt.Errorf("%s: empty '##' task heading", sourcePath)
-		}
-		if current != nil {
-			current.lines = append(current.lines, line)
-		}
-	}
-
-	if len(sections) == 0 {
-		return nil, fmt.Errorf("%s: roadmap must contain at least one '## <Task Title>' section", sourcePath)
-	}
-
-	var units []contract.WorkUnit
-	for idx, sec := range sections {
-		stepNum := idx + 1
-		var strippedLines []string
-		var preExtractedDeps []int
-		inDepsSection, inWritesSection := false, false
-
-		for _, l := range sec.lines {
-			t := strings.TrimSpace(l)
-			lower := strings.ToLower(t)
-			if strings.HasPrefix(lower, "### ") {
-				hdr := strings.TrimSpace(strings.TrimPrefix(lower, "### "))
-				inDepsSection = hdr == "depends on" || hdr == "dependencies"
-				inWritesSection = hdr == "expected writes"
-				strippedLines = append(strippedLines, l)
-				continue
-			}
-			if !inWritesSection && (strings.HasPrefix(lower, "depends on:") || strings.HasPrefix(lower, "depends_on:")) {
-				val := strings.TrimSpace(t[len("depends on:"):])
-				parsedDeps, err := parseRoadmapDepTokens(val, false)
-				if err != nil {
-					return nil, fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, sec.title, err)
-				}
-				preExtractedDeps = append(preExtractedDeps, parsedDeps...)
-				continue
-			}
-			if inDepsSection && t != "" {
-				parsedDeps, err := parseRoadmapDepTokens(t, true)
-				if err != nil {
-					return nil, fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, sec.title, err)
-				}
-				preExtractedDeps = append(preExtractedDeps, parsedDeps...)
-				continue
-			}
-			strippedLines = append(strippedLines, l)
-		}
-
-		body := strings.Join(strippedLines, "\n")
-		for _, fence := range roadmapYAMLFence.FindAllStringSubmatch(body, -1) {
-			if err := rejectNullRoadmapWrites(fence[1]); err != nil {
-				return nil, fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, sec.title, err)
-			}
-		}
-		writes, err := contract.ParseMarkdownExpectedWrites(body)
-		if err != nil {
-			return nil, fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, sec.title, err)
-		}
-		wu, structuredErr := contract.ParseWorkUnitFromIssue(stepNum, sec.title, body)
-		if structuredErr == nil {
-			if len(writes) > 0 && !slices.Equal(writes, wu.ExpectedWrites) {
-				return nil, fmt.Errorf("%s step %d (%s): ambiguous Expected Writes declaration", sourcePath, stepNum, sec.title)
-			}
-			wu.IssueNumber = 0
-			wu.ParentIssue = 0
-			wu.Title = sec.title
-			wu.ID = "PLAN-" + workspace.Slugify(sec.title)
-			if len(preExtractedDeps) > 0 {
-				wu.DependsOn = preExtractedDeps
-			}
-			units = append(units, *wu)
-			continue
-		}
-
-		if errors.Is(structuredErr, contract.ErrExpectedWrites) ||
-			(strings.Contains(body, "```yaml") && strings.Contains(body, "expected_writes")) {
-			return nil, fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, sec.title, structuredErr)
-		}
-		var objectiveParts []string
-		var constraints []string
-		var acceptance []string
-		dependsOn := append([]int(nil), preExtractedDeps...)
-		workflowName := ""
-		gate := defaultGate
-		mode := ""
-
-		for _, l := range strippedLines {
-			t := strings.TrimSpace(l)
-			if t == "" {
-				continue
-			}
-			lower := strings.ToLower(t)
-			switch {
-			case strings.HasPrefix(lower, "### ") && strings.TrimSpace(strings.TrimPrefix(lower, "### ")) == "expected writes":
-				mode = "expected_writes"
-				continue
-			case mode == "expected_writes" && !strings.HasPrefix(lower, "### "):
-				continue
-			case strings.HasPrefix(lower, "### objective") || strings.HasPrefix(lower, "**objective**"):
-				mode = "objective"
-				continue
-			case strings.HasPrefix(lower, "### constraint") || strings.HasPrefix(lower, "**constraint"):
-				mode = "constraints"
-				continue
-			case strings.HasPrefix(lower, "### acceptance") || strings.HasPrefix(lower, "**acceptance"):
-				mode = "acceptance"
-				continue
-			case strings.HasPrefix(lower, "### depends on") || strings.HasPrefix(lower, "### dependencies"):
-				mode = "depends_on"
-				continue
-			case strings.HasPrefix(lower, "### workflow"):
-				mode = "workflow"
-				continue
-			case strings.HasPrefix(lower, "### plan gate") || strings.HasPrefix(lower, "### plan review gate") || strings.HasPrefix(lower, "### gate"):
-				mode = "gate"
-				continue
-			case strings.HasPrefix(lower, "workflow:"):
-				workflowName = strings.TrimSpace(t[len("workflow:"):])
-				continue
-			case strings.HasPrefix(lower, "gate:"):
-				g := contract.GateMode(strings.ToLower(strings.TrimSpace(t[len("gate:"):])))
-				if err := contract.ValidateGate(g); err != nil {
-					return nil, fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, sec.title, err)
-				}
-				if g != "" {
-					gate = g
-				}
-				continue
-			case mode == "expected_writes":
-				mode = ""
-			}
-
-			isBullet := strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ")
-			isCheck := strings.HasPrefix(t, "- [ ] ") || strings.HasPrefix(t, "- [x] ") || strings.HasPrefix(t, "- [X] ") || strings.HasPrefix(t, "* [ ] ") || strings.HasPrefix(t, "* [x] ")
-			cleanItem := t
-			for _, p := range []string{"- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "- ", "* "} {
-				if strings.HasPrefix(cleanItem, p) {
-					cleanItem = strings.TrimSpace(strings.TrimPrefix(cleanItem, p))
-					break
-				}
-			}
-
-			switch mode {
-			case "constraints":
-				if cleanItem != "" {
-					constraints = append(constraints, cleanItem)
-				}
-			case "acceptance":
-				if cleanItem != "" {
-					acceptance = append(acceptance, cleanItem)
-				}
-			case "objective":
-				if cleanItem != "" {
-					objectiveParts = append(objectiveParts, cleanItem)
-				}
-			case "workflow":
-				if cleanItem != "" {
-					workflowName = strings.ToLower(cleanItem)
-				}
-			case "gate":
-				if cleanItem != "" && !strings.EqualFold(cleanItem, "_no response_") {
-					g := contract.GateMode(strings.ToLower(cleanItem))
-					if err := contract.ValidateGate(g); err != nil {
-						return nil, fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, sec.title, err)
-					}
-					gate = g
-				}
-			case "depends_on":
-				// Handled in pre-scan above
-			default:
-				if isCheck || isBullet {
-					if cleanItem != "" {
-						acceptance = append(acceptance, cleanItem)
-					}
-				} else {
-					objectiveParts = append(objectiveParts, t)
-				}
-			}
-		}
-
-		obj := strings.TrimSpace(strings.Join(objectiveParts, " "))
-		if obj == "" && len(acceptance) > 0 {
-			obj = fmt.Sprintf("%s: %s", sec.title, strings.Join(acceptance, "; "))
-		}
-		if obj == "" {
-			obj = sec.title
-		}
-		units = append(units, contract.WorkUnit{
-			ID:             "PLAN-" + workspace.Slugify(sec.title),
-			Title:          sec.title,
-			Objective:      obj,
-			Constraints:    constraints,
-			Acceptance:     acceptance,
-			Workflow:       workflowName,
-			Gate:           gate,
-			DependsOn:      dependsOn,
-			ExpectedWrites: writes,
-		})
-	}
-
-	return normalizeProposedUnits(units, defaultConstraints, defaultGate, false), nil
-}
-
-var hasAlphaNumRegex = regexp.MustCompile(`[a-zA-Z0-9]`)
-
-func validateRoadmapUnits(sourcePath string, units []contract.WorkUnit) error {
-	seenIDs := make(map[string]int, len(units))
-	seenSlugs := make(map[string]int, len(units))
-	seenTitles := make(map[string]int, len(units))
-
-	for i := range units {
-		stepNum := i + 1
-		u := &units[i]
-		u.IssueNumber = 0
-		u.ParentIssue = 0
-
-		if strings.TrimSpace(u.Title) == "" || !hasAlphaNumRegex.MatchString(u.Title) {
-			return fmt.Errorf("%s step %d: task title %q must contain alphanumeric characters", sourcePath, stepNum, u.Title)
-		}
-		if len(u.Acceptance) == 0 {
-			return fmt.Errorf("%s step %d (%s): at least one non-blank acceptance criterion is required", sourcePath, stepNum, u.Title)
-		}
-		for _, acc := range u.Acceptance {
-			if strings.TrimSpace(acc) == "" {
-				return fmt.Errorf("%s step %d (%s): acceptance criteria must not contain blank items", sourcePath, stepNum, u.Title)
-			}
-		}
-		if err := contract.ValidateGate(u.Gate); err != nil {
-			return fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, u.Title, err)
-		}
-		if err := contract.ValidateWorkUnit(u); err != nil {
-			return fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, u.Title, err)
-		}
-		if _, err := contract.FormatIssueMarkdownWithWriteCheck(u); err != nil {
-			return fmt.Errorf("%s step %d (%s): %w", sourcePath, stepNum, u.Title, err)
-		}
-
-		idKey := strings.ToLower(strings.TrimSpace(u.ID))
-		if prev, exists := seenIDs[idKey]; exists {
-			return fmt.Errorf("%s step %d (%s): duplicate task ID %q (collides with step %d)", sourcePath, stepNum, u.Title, u.ID, prev)
-		}
-		seenIDs[idKey] = stepNum
-
-		titleKey := strings.ToLower(strings.TrimSpace(u.Title))
-		if prev, exists := seenTitles[titleKey]; exists {
-			return fmt.Errorf("%s step %d (%s): duplicate task title (collides with step %d)", sourcePath, stepNum, u.Title, prev)
-		}
-		seenTitles[titleKey] = stepNum
-
-		slugKey := workspace.Slugify(u.Title)
-		if prev, exists := seenSlugs[slugKey]; exists {
-			return fmt.Errorf("%s step %d (%s): task title slug %q collides with step %d", sourcePath, stepNum, u.Title, slugKey, prev)
-		}
-		seenSlugs[slugKey] = stepNum
-
-		seenDeps := make(map[int]bool, len(u.DependsOn))
-		for _, dep := range u.DependsOn {
-			if dep <= 0 {
-				return fmt.Errorf("%s step %d (%s): invalid depends_on reference %d", sourcePath, stepNum, u.Title, dep)
-			}
-			if seenDeps[dep] {
-				return fmt.Errorf("%s step %d (%s): duplicate depends_on reference %d", sourcePath, stepNum, u.Title, dep)
-			}
-			seenDeps[dep] = true
-			if dep == stepNum {
-				return fmt.Errorf("%s step %d (%s): self-referential depends_on step %d", sourcePath, stepNum, u.Title, dep)
-			}
-			if dep > stepNum && dep <= len(units) {
-				return fmt.Errorf("%s step %d (%s): forward depends_on reference to step %d", sourcePath, stepNum, u.Title, dep)
-			}
-		}
-	}
-	return nil
+	return contract.DecodeRoadmap(raw, rawSource, displayPath, defaultConstraints, cfg, ".")
 }
 
 func deriveRoadmapEpicTitle(absSource, rawSource string, isYAML bool) string {
@@ -1348,17 +855,6 @@ func formatRoadmapEpicBody(rawSource string, isYAML bool) string {
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
-}
-
-func computeChildInputHash(u contract.WorkUnit) (string, error) {
-	cp := u
-	cp.IssueNumber = 0
-	cp.ParentIssue = 0
-	raw, err := json.Marshal(cp)
-	if err != nil {
-		return "", err
-	}
-	return sha256Hex(string(raw)), nil
 }
 
 var (
@@ -1580,10 +1076,7 @@ func (e *Engine) applyRoadmapEpicAndChildren(
 	for i, u := range units {
 		stepNum := i + 1
 		keyHash := sha256Hex(u.ID)
-		inputHash, err := computeChildInputHash(u)
-		if err != nil {
-			return fmt.Errorf("%s step %d (%s): %w", opts.FromFile, stepNum, u.Title, err)
-		}
+		inputHash := contract.RoadmapInputDigest(u)
 		keyHashes[i] = keyHash
 		inputHashes[i] = inputHash
 		proposedKeys[keyHash] = true
@@ -1614,6 +1107,20 @@ func (e *Engine) applyRoadmapEpicAndChildren(
 		}
 	}
 
+	var creationRecords map[string]lease.RoadmapCreation
+	if existingEpic != nil {
+		state, _, err := e.LeaseManager.RoadmapState(ctx, existingEpic.Number)
+		if err != nil {
+			return err
+		}
+		if state != nil {
+			if state.RoadmapPublication != nil && !state.RoadmapPublication.Complete {
+				return fmt.Errorf("parent #%d has a pending reviewed publication; resume it first", existingEpic.Number)
+			}
+			creationRecords = state.RoadmapCreations
+		}
+	}
+
 	// Verify existing children's formatted bodies match resolved dependencies before any writes.
 	if existingEpic != nil {
 		for i, u := range units {
@@ -1621,6 +1128,13 @@ func (e *Engine) applyRoadmapEpicAndChildren(
 			existing, ok := existingChildrenByKey[keyHashes[i]]
 			if !ok {
 				continue
+			}
+			st, _, err := e.LeaseManager.RoadmapState(ctx, existing.issue.Number)
+			if err != nil {
+				return err
+			}
+			if st != nil && (st.Roadmap != nil || st.RoadmapPending != "") {
+				return fmt.Errorf("issue #%d has a reviewed roadmap revision; use --revision and preview the committed definition", existing.issue.Number)
 			}
 			expectedUnit := u
 			expectedUnit.ParentIssue = existingEpic.Number
@@ -1713,6 +1227,16 @@ func (e *Engine) applyRoadmapEpicAndChildren(
 		inputHash := inputHashes[i]
 		if existing, ok := existingChildrenByKey[keyHash]; ok {
 			childIss := existing.issue
+			creationKey := sourceHash + ":" + keyHash
+			if record := creationRecords[creationKey]; record.Dispatching {
+				recovered, err := e.createRoadmapChild(ctx, existingEpic.Number, creationKey, "", record.Title, record.Body)
+				if err != nil {
+					return err
+				}
+				if recovered.Number != childIss.Number {
+					return fmt.Errorf("parent #%d has conflicting creation evidence for issue #%d", existingEpic.Number, childIss.Number)
+				}
+			}
 			u.IssueNumber = childIss.Number
 			stepToIssueNum[stepNum] = childIss.Number
 			if err := e.Tracker.LinkSubIssue(ctx, existingEpic.Number, childIss.Number); err != nil {
@@ -1724,16 +1248,11 @@ func (e *Engine) applyRoadmapEpicAndChildren(
 			continue
 		}
 
-		formattedBody, err := contract.FormatIssueMarkdownWithWriteCheck(u)
+		fullChildBody, err := roadmapCreationBody(*u, sourceHash, keyHash, inputHash)
 		if err != nil {
 			return fmt.Errorf("format child step %d (%s): %w", stepNum, u.Title, err)
 		}
-		formattedBody = strings.TrimSuffix(formattedBody, "\n")
-		bodyHash := sha256Hex(formattedBody)
-		childMarker := fmt.Sprintf("<!-- swarm:project-plan:v1 source=%s key=%s input=%s body=%s -->", sourceHash, keyHash, inputHash, bodyHash)
-		fullChildBody := formattedBody + "\n" + childMarker
-
-		childIss, err := e.Tracker.CreateIssue(ctx, u.Title, fullChildBody, []string{"swarm:draft"})
+		childIss, err := e.createRoadmapChild(ctx, existingEpic.Number, sourceHash+":"+keyHash, "", u.Title, fullChildBody)
 		if err != nil {
 			return fmt.Errorf("create child step %d (%s) under parent #%d (created children: %v): %w", stepNum, u.Title, existingEpic.Number, createdNums, err)
 		}
@@ -1806,20 +1325,8 @@ func synthesizeWorkUnitFromRawIssue(iss *tracker.Issue, defaultConstraints []str
 		Objective:   objective,
 		Constraints: append([]string(nil), defaultConstraints...),
 		Acceptance:  acceptance,
-		Workflow:    inferWorkflowFromText(iss.Title + " " + objective),
+		Workflow:    contract.InferRoadmapWorkflow(iss.Title + " " + objective),
 		Gate:        gate,
-	}
-}
-
-func inferWorkflowFromText(text string) string {
-	lower := strings.ToLower(text)
-	switch {
-	case strings.Contains(lower, "bug") || strings.Contains(lower, "fix") || strings.Contains(lower, "crash") || strings.Contains(lower, "regression"):
-		return "bugfix"
-	case strings.Contains(lower, "refactor") || strings.Contains(lower, "cleanup") || strings.Contains(lower, "extract"):
-		return "refactor"
-	default:
-		return "feature"
 	}
 }
 

@@ -56,7 +56,7 @@ func (m *Manager) ReapproveRebase(ctx context.Context, n, number int, expectedBa
 	if err != nil {
 		return nil, err
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+	wu, err := m.ResolveWorkUnit(ctx, st, issue)
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +128,7 @@ func (m *Manager) ReapproveRebase(ctx context.Context, n, number int, expectedBa
 	if err != nil {
 		return nil, err
 	}
-	latestUnit, err := contract.ParseWorkUnitFromIssue(n, latestIssue.Title, latestIssue.Body)
+	latestUnit, err := m.ResolveWorkUnit(ctx, st, latestIssue)
 	if err != nil {
 		return nil, err
 	}

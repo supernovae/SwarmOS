@@ -23,6 +23,7 @@ import (
 	"github.com/supernovae/swarmos/internal/harness"
 	"github.com/supernovae/swarmos/internal/lease"
 	"github.com/supernovae/swarmos/internal/tracker"
+	"github.com/supernovae/swarmos/internal/workflow"
 	"github.com/supernovae/swarmos/internal/workspace"
 )
 
@@ -1355,3 +1356,158 @@ func TestPolicyRefreshInventory(t *testing.T) {
 }
 
 const testPRRefreshWorkUnit = "### Objective\n\nRun the policy fixture\n\n### Constraints\n\n- Preserve checkpoints\n\n### Acceptance Criteria\n\n- Show status\n\n### Workflow\n\nfeature\n"
+
+func TestCLIRoadmapRevisionApprovalAndWork(t *testing.T) {
+	f := newCLIFixture(t)
+	ctx := t.Context()
+	policyRefreshCLIOrigin(t, f.root)
+	file := filepath.Join(f.root, "roadmap.yaml")
+	commit := func(text string) string {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		prGit(t, f.root, "add", "roadmap.yaml")
+		prGit(t, f.root, "commit", "-m", "published roadmap")
+		prGit(t, f.root, "push", "origin", "HEAD:main")
+		return strings.TrimSpace(prGit(t, f.root, "rev-parse", "HEAD"))
+	}
+	base := `- id: child
+  title: Original task
+  objective: Implement original behavior
+  acceptance: [Original works]
+  expected_writes: [old.go]
+`
+	commit(base)
+	f.must(t, "repo", "plan", "--from", file, "--apply")
+	after := `- id: sibling
+  title: New prerequisite
+  objective: Complete prerequisite
+  acceptance: [Prerequisite works]
+- id: child
+  title: Revised task
+  objective: Implement revised behavior
+  acceptance: [Revised works]
+  expected_writes: [new.go]
+  depends_on: [1]
+`
+	oid := commit(after)
+	opts := []string{"repo", "plan", "--from", "roadmap.yaml", "--revision", oid}
+	preview := f.must(t, append(slices.Clone(opts), "--json")...)
+	var report struct{ Report workflow.ProjectPlanReport }
+	if err := json.Unmarshal([]byte(preview), &report); err != nil || len(report.Report.RevisionDeltas) != 2 {
+		t.Fatalf("preview: %v %s", err, preview)
+	}
+	child := report.Report.RevisionDeltas[1].Issue.Number
+	n := strconv.Itoa(child)
+	if _, err := f.run(append(slices.Clone(opts), "--apply", "--ready", "--expect-preview", report.Report.PreviewDigest)...); err == nil {
+		t.Fatal("accepted --ready with reviewed apply")
+	}
+	f.must(t, append(slices.Clone(opts), "--apply", "--expect-preview", report.Report.PreviewDigest)...)
+	if _, err := f.run("issue", "claim", n, "--agent", "mock"); err == nil {
+		t.Fatal("bound task claimed without explicit approval")
+	}
+	if _, err := f.run("issue", "edit", n, "--objective", "tracker authority"); err == nil || !strings.Contains(err.Error(), "Git-authoritative") {
+		t.Fatalf("bound issue edit: %v", err)
+	}
+	if _, err := f.tracker.UpdateIssueBody(ctx, child, "Human-edited tracker narrative"); err != nil {
+		t.Fatal(err)
+	}
+	f.must(t, "issue", "approve", n)
+	issue, err := f.tracker.GetIssue(ctx, child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := f.state(t, child)
+	effective, err := f.manager.ResolveWorkUnit(ctx, st, issue)
+	if err != nil || st.TaskDigest != contract.DigestWorkUnit(effective) || !slices.Equal(effective.ExpectedWrites, []string{"new.go"}) {
+		t.Fatalf("bound approval: %+v %v", effective, err)
+	}
+	if _, err := f.manager.Acquire(ctx, child, "alice", "mock", "plan", time.Hour, 1); !errors.Is(err, lease.ErrDependenciesUnmet) {
+		t.Fatalf("bound prerequisite was bypassed: %v", err)
+	}
+	if err := f.tracker.CloseIssueCompleted(ctx, effective.DependsOn[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.tracker.UpdateIssueBody(ctx, child, "Later tracker narrative"); err != nil {
+		t.Fatal(err)
+	}
+	refreshed := f.must(t, "issue", "refresh", n, "--json")
+	var refresh policyRefreshOutput
+	if err := json.Unmarshal([]byte(refreshed), &refresh); err != nil || refresh.Expect == "" || refresh.Target.Task != st.TaskDigest || !refresh.ContentEdited {
+		t.Fatalf("refresh lost the bound contract: %v %s", err, refreshed)
+	}
+	inventory := f.must(t, "repo", "policy-status", "--json")
+	var rows []policyRefreshOutput
+	if err := json.Unmarshal([]byte(inventory), &rows); err != nil {
+		t.Fatalf("policy inventory: %v %s", err, inventory)
+	}
+	if !slices.ContainsFunc(rows, func(row policyRefreshOutput) bool {
+		return row.Issue == child && row.Target.Task == st.TaskDigest && row.ContentEdited
+	}) {
+		t.Fatalf("inventory did not resolve the bound WorkUnit: %s", inventory)
+	}
+
+	if out := f.must(t, "issue", "status", n, "--json"); !strings.Contains(out, st.TaskDigest) {
+		t.Fatalf("status lost recorded bound digest: %s", out)
+	}
+	tampered := *st
+	altered := *st.Roadmap
+	altered.Commit = strings.Repeat("0", 40)
+	tampered.Roadmap = &altered
+	if _, err := f.manager.ResolveWorkUnit(ctx, &tampered, issue); err == nil {
+		t.Fatal("tampered binding fell back to issue body")
+	}
+
+	tampered.Roadmap = nil
+	if _, err := f.manager.ResolveWorkUnit(ctx, &tampered, issue); err == nil || !strings.Contains(err.Error(), "missing its approved roadmap binding") {
+		t.Fatalf("removed binding did not fail closed: %v", err)
+	}
+	objectless := t.TempDir()
+	prGit(t, objectless, "init", "-b", "main")
+	if _, err := lease.ResolveLedgerWorkUnit(ctx, objectless, st, issue); err == nil || !strings.Contains(err.Error(), oid) {
+		t.Fatalf("missing Git object did not fail closed: %v", err)
+	}
+
+	// Move the trusted approval base independently of the roadmap revision.
+	prGit(t, f.root, "commit", "--allow-empty", "-m", "advance approved policy base")
+	prGit(t, f.root, "push", "origin", "HEAD:main")
+	if _, err := f.run("issue", "refresh", n, "--apply", "--expect", refresh.Expect); !errors.Is(err, lease.ErrClaimFence) {
+		t.Fatalf("stale policy preview applied: %v", err)
+	}
+	refreshed = f.must(t, "issue", "refresh", n, "--json")
+	if err := json.Unmarshal([]byte(refreshed), &refresh); err != nil || refresh.Expect == "" || refresh.Target.Task != st.TaskDigest {
+		t.Fatalf("new refresh preview: %v %s", err, refreshed)
+	}
+	f.must(t, "issue", "refresh", n, "--apply", "--expect", refresh.Expect)
+	f.must(t, "issue", "refresh", n, "--apply", "--expect", refresh.Expect)
+	if current := f.state(t, child); current.BaseSHA == st.BaseSHA || current.TaskDigest != st.TaskDigest || current.Roadmap.Commit != oid {
+		t.Fatalf("refresh changed roadmap identity or failed to advance approval base: %+v", current)
+	}
+	eng, err := workflow.NewEngine(f.root, f.tracker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre, err := eng.Preflight(ctx, workflow.WorkOptions{RepoRoot: f.root, IssueNumber: child, Phase: "plan", AgentName: "mock", InspectOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pre.Issue.Body != "Later tracker narrative" || !slices.Equal(pre.WorkUnit.Acceptance, []string{"Revised works"}) || !slices.Equal(pre.WorkUnit.ExpectedWrites, []string{"new.go"}) {
+		t.Fatalf("work preflight used stale issue body: %+v", pre.WorkUnit)
+	}
+	claimed := f.must(t, "issue", "claim", "--next", "--agent", "mock", "--json")
+	var claim struct {
+		IssueNumber int    `json:"issue_number"`
+		Worktree    string `json:"worktree"`
+	}
+	if err := json.Unmarshal([]byte(claimed), &claim); err != nil || claim.IssueNumber != child {
+		t.Fatalf("ready selection %v: %s", err, claimed)
+	}
+	bundle, err := os.ReadFile(filepath.Join(claim.Worktree, ".swarm", "active", "WORKUNIT.md"))
+	if err != nil || !strings.Contains(string(bundle), "Revised works") || !strings.Contains(string(bundle), "new.go") || strings.Contains(string(bundle), "Later tracker narrative") {
+		t.Fatalf("compiled bundle used wrong contract: %v %s", err, bundle)
+	}
+	if _, err := f.run("issue", "refresh", n, "--apply", "--expect", refresh.Expect); !errors.Is(err, lease.ErrClaimFence) {
+		t.Fatalf("refresh did not fence claim: %v", err)
+	}
+}

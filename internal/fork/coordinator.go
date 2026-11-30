@@ -584,7 +584,7 @@ func (c *Coordinator) executeRequest(ctx context.Context, requestID int64, actor
 				}
 				r.VerifyDroppedPaths(ctx, c.RepoRoot)
 			}
-			if err = prservice.ProjectReviewEvidence(ctx, c.Tracker, &currentState, req.PRNumber); err != nil {
+			if err = prservice.ProjectReviewEvidence(ctx, c.Tracker, &currentState, req.PRNumber, c.RepoRoot); err != nil {
 				return nil, "", fmt.Errorf("PR head published; retry pr submit to update review evidence: %w", err)
 			}
 			if err = prservice.ProjectRebase(ctx, c.Tracker, &currentState, req.PRNumber); err != nil {
@@ -691,7 +691,7 @@ func (c *Coordinator) verifyRevisionEvidence(ctx context.Context, issueNumber in
 	if err != nil {
 		return err
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
+	wu, err := lease.ResolveLedgerWorkUnit(ctx, c.RepoRoot, st, issue)
 	if err != nil {
 		return err
 	}

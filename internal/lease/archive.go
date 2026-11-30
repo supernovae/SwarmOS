@@ -140,7 +140,7 @@ func (m *Manager) archiveEligibility(ctx context.Context, s *coordination.GitSto
 				workUnit = true
 			}
 		}
-		wu, e := contract.ParseWorkUnitFromIssue(candidate.Number, candidate.Title, candidate.Body)
+		wu, e := m.LoadWorkUnit(ctx, candidate)
 		if e != nil {
 			if !workUnit {
 				continue

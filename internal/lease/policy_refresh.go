@@ -106,7 +106,7 @@ func refreshContentDigest(issue *tracker.Issue) string {
 }
 
 func refreshContentMatches(st *IssueState, issue *tracker.Issue) bool {
-	return st.PolicyRefreshIssueRevision == "" || st.PolicyRefreshIssueRevision == refreshContentDigest(issue)
+	return st.Roadmap != nil || st.PolicyRefreshIssueRevision == "" || st.PolicyRefreshIssueRevision == refreshContentDigest(issue)
 }
 
 func (m *Manager) approvalTarget(ctx context.Context, wu *contract.WorkUnit, lookup *approvalLookup) (PolicyBaseline, error) {
@@ -329,7 +329,13 @@ func refreshIntent(scope string, r PolicyRefreshReport) string {
 func (m *Manager) observePolicyRefresh(ctx context.Context, issue *tracker.Issue, lookup *approvalLookup, scope string, inventory bool) *refreshObservation {
 	n := issue.Number
 	st, rev, stateErr := m.loadRefreshState(ctx, n)
-	wu, parseErr := contract.ParseInlineWorkUnit(n, issue.Title, issue.Body)
+	var wu *contract.WorkUnit
+	var parseErr error
+	if st != nil && (st.Roadmap != nil || st.RoadmapPending != "") {
+		wu, parseErr = m.ResolveWorkUnit(ctx, st, issue)
+	} else {
+		wu, parseErr = contract.ParseInlineWorkUnit(n, issue.Title, issue.Body)
+	}
 	if inventory && parseErr != nil && errors.Is(stateErr, coordination.ErrNotFound) {
 		return nil
 	}
@@ -363,7 +369,7 @@ func (m *Manager) observePolicyRefresh(ctx context.Context, issue *tracker.Issue
 	switch {
 	case parseErr != nil:
 		factsErr = parseErr
-	case st.ApprovedBy == "" || st.TaskDigest == "" || st.PolicyDigest == "" || st.BaseSHA == "":
+	case !roadmapApprovalCurrent(st) || st.ApprovedBy == "" || st.TaskDigest == "" || st.PolicyDigest == "" || st.BaseSHA == "":
 		factsErr = fmt.Errorf("no recorded WorkUnit approval")
 	default:
 		factsErr = m.compareRefreshPolicy(ctx, lookup, o)
@@ -446,7 +452,7 @@ func (m *Manager) compareRefreshPolicy(ctx context.Context, lookup *approvalLook
 		return err
 	}
 	r.TaskEdited = r.Approved.Task != r.Target.Task
-	r.ContentEdited = !refreshContentMatches(o.state, o.issue)
+	r.ContentEdited = o.state.PolicyRefreshIssueRevision != "" && o.state.PolicyRefreshIssueRevision != refreshContentDigest(o.issue)
 	approved, err := m.approvalPolicy(ctx, lookup, r.Approved.Base)
 	if err != nil {
 		return err
@@ -577,7 +583,7 @@ func (m *Manager) ApplyPolicyRefresh(ctx context.Context, n int, owner, expect s
 		return r, fmt.Errorf("%w: issue #%d is %s (%s); %s", ErrClaimFence, n, r.Classification, r.Reason, r.Action)
 	}
 	st := o.state
-	unchanged := r.Target.matches(st) && !r.ContentEdited
+	unchanged := r.Target.matches(st) && (st.Roadmap != nil || !r.ContentEdited)
 	retry := unchanged && st.PolicyRefreshToken == expect && strings.HasPrefix(expect, o.stable+".")
 	if expect != r.Expect && !retry {
 		return r, fmt.Errorf("%w: issue, policy target, or ledger revision changed; run a new preview", ErrClaimFence)
@@ -609,6 +615,15 @@ func (m *Manager) ApplyPolicyRefresh(ctx context.Context, n int, owner, expect s
 	retained, err := m.verifyRefreshCheckpoint(ctx, st, n)
 	if err != nil {
 		return r, err
+	}
+	if st.Roadmap != nil {
+		current, err := m.ResolveWorkUnit(ctx, st, o.issue)
+		if err != nil {
+			return r, err
+		}
+		if contract.DigestWorkUnit(current) != r.Target.Task {
+			return r, ErrClaimFence
+		}
 	}
 	final, err := m.tracker.GetIssue(ctx, n)
 	if err != nil {

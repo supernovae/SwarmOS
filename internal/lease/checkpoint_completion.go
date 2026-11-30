@@ -280,7 +280,7 @@ func (m *Manager) checkCompletion(ctx context.Context, st *IssueState, c *Checkp
 	if err != nil {
 		return err
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(c.Issue, issue.Title, issue.Body)
+	wu, err := m.ResolveWorkUnit(ctx, st, issue)
 	if err != nil {
 		return err
 	}

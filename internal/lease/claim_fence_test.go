@@ -32,6 +32,13 @@ type claimFenceWrite struct {
 // This literal inventory deliberately requires a human classification whenever
 // Manager gains an exported method. Empty reasons denote claim-scoped writers.
 var claimFenceInventory = map[string]string{
+	"LoadWorkUnit":           "read-only effective WorkUnit lookup",
+	"ResolveWorkUnit":        "read-only resolution of a supplied ledger snapshot",
+	"RoadmapState":           "read-only publication snapshot",
+	"SaveRoadmapCreation":    "maintainer parent publication CAS, refuses worker claim tokens",
+	"SaveRoadmapDraft":       "maintainer draft CAS, refuses worker claim tokens and historical claims",
+	"SaveRoadmapPublication": "maintainer parent journal CAS, refuses worker claim tokens",
+
 	"AuthorizeGapAcknowledgment":     "read-only authenticated authorization; no durable state write",
 	"RecordGapAcknowledgment":        "",
 	"Acquire":                        "claim acquisition",
@@ -559,5 +566,36 @@ func TestIssue470ReusedProvenanceCannotAuthorizeWrite(t *testing.T) {
 	}
 	if !bytes.Equal(before, after) || revision != next {
 		t.Fatal("stale writer changed CAS")
+	}
+}
+
+func TestManagerRoadmapMutationsRejectWorkerClaim(t *testing.T) {
+	ctx := t.Context()
+	m, _, issue := testManager(t)
+	st, err := m.Acquire(ctx, issue.Number, fenceOwner, "mock", "plan", time.Hour, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.BindClaim(issue.Number, "superseded-"+st.Lease.ClaimID)
+	_, rev, err := m.Store().Load(ctx, issue.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func() error{
+		func() error { return m.SaveRoadmapPublication(ctx, issue.Number, rev, &RoadmapPublication{}, "") },
+		func() error {
+			return m.SaveRoadmapDraft(ctx, issue.Number, rev, issue.Number+1, "", "other-publication", nil, false)
+		},
+		func() error {
+			return m.SaveRoadmapCreation(ctx, issue.Number, rev, "stable-key", "", RoadmapCreation{})
+		},
+	} {
+		if err := mutate(); !errors.Is(err, ErrClaimFence) {
+			t.Fatalf("roadmap mutation used a stale worker claim: %v", err)
+		}
+	}
+	_, after, err := m.Store().Load(ctx, issue.Number)
+	if err != nil || after != rev {
+		t.Fatalf("stale worker changed coordination state: %q -> %q: %v", rev, after, err)
 	}
 }

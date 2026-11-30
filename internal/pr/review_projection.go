@@ -14,7 +14,7 @@ const reviewStart = "<!-- swarm:review-evidence:start -->"
 const reviewEnd = "<!-- swarm:review-evidence:end -->"
 
 // ProjectReviewEvidence refreshes coordinator-owned issue and review evidence.
-func ProjectReviewEvidence(ctx context.Context, tr tracker.Tracker, st *lease.IssueState, number int) error {
+func ProjectReviewEvidence(ctx context.Context, tr tracker.Tracker, st *lease.IssueState, number int, roots ...string) error {
 	if st == nil || len(st.Artifacts) == 0 {
 		return nil
 	}
@@ -34,7 +34,11 @@ func ProjectReviewEvidence(ctx context.Context, tr tracker.Tracker, st *lease.Is
 		if err != nil {
 			return err
 		}
-		unit, err := contract.ParseWorkUnitFromIssue(issueRecord.Number, issueRecord.Title, issueRecord.Body)
+		var root string
+		if len(roots) > 0 {
+			root = roots[0]
+		}
+		unit, err := lease.ResolveLedgerWorkUnit(ctx, root, st, issueRecord)
 		if err != nil {
 			return err
 		}

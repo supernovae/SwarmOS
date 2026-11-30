@@ -179,10 +179,6 @@ func pullNextReadyIssueResolved(ctx context.Context, cmd *cobra.Command, rootOpt
 			if issue.IsParent() || slices.Contains(issue.Labels, "swarm:pr-open") {
 				continue
 			}
-			wu, err := contract.ParseWorkUnitFromIssueWithRoot(issue.Number, issue.Title, issue.Body, target.Path)
-			if err != nil {
-				continue
-			}
 			state, err := readState(ctx, issue.Number)
 			if errors.Is(err, coordination.ErrNotFound) {
 				continue
@@ -192,6 +188,10 @@ func pullNextReadyIssueResolved(ctx context.Context, cmd *cobra.Command, rootOpt
 			}
 			if state == nil || state.Decomposition != nil || state.Lease.Status == "completed" ||
 				state.Lease.Status == "active" && state.Lease.ExpiresAt.After(rootOpts.now()) {
+				continue
+			}
+			wu, err := lease.ResolveLedgerWorkUnit(ctx, target.Path, state, issue)
+			if err != nil {
 				continue
 			}
 			if err := mgr.VerifyDependencies(ctx, wu); err != nil {
@@ -469,7 +469,7 @@ func orderByOverlap(ctx context.Context, tr tracker.Tracker, readState func(cont
 	}
 	recordWrites := func(issue *tracker.Issue, state *lease.IssueState) {
 		contributors[issue.Number] = nil
-		wu, err := contract.ParseWorkUnitFromIssueWithRoot(issue.Number, issue.Title, issue.Body, repoRoot)
+		wu, err := lease.ResolveLedgerWorkUnit(ctx, repoRoot, state, issue)
 		if err != nil {
 			recordFailure(issue.Number, err)
 		} else if contract.DigestWorkUnit(wu) == state.TaskDigest {
@@ -563,8 +563,11 @@ func orderByOverlap(ctx context.Context, tr tracker.Tracker, readState func(cont
 			delete(peers, issue.Number)
 		}
 		var writes []string
-		if wu, err := contract.ParseWorkUnitFromIssueWithRoot(issue.Number, issue.Title, issue.Body, repoRoot); err == nil {
-			writes = wu.ExpectedWrites
+		state, err := readState(ctx, issue.Number)
+		if err == nil || errors.Is(err, coordination.ErrNotFound) {
+			if wu, err := lease.ResolveLedgerWorkUnit(ctx, repoRoot, state, issue); err == nil {
+				writes = wu.ExpectedWrites
+			}
 		}
 		overlap := workflow.AssessTouchpointOverlap(writes, peers)
 		o := &overlapSelection{

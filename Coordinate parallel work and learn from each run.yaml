@@ -143,6 +143,11 @@
   workflow: "feature"
   gate: "human"
   depends_on: [2]
+# #631 owner decision: Apply reviewed draft revisions from the committed upstream
+# roadmap at a verified Git object ID and keep the existing child identity and issue
+# number. A maintainer applies the revision through fenced state. Preserve the
+# tracker title and body, surface intervening edits, and require explicit approval
+# of the bound Git contract before claim or work.
 - title: "Apply a reviewed Git roadmap revision to an existing draft child"
   objective: "Let an owner revise an unclaimed draft child from its tracked roadmap without creating a replacement issue. Cover the existing stable task ID and project-plan markers for local and GitHub trackers in internal/workflow/project_plan.go. Rewriting completed or active work and approving changed tasks are outside scope."
   constraints:

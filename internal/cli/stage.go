@@ -141,7 +141,7 @@ func newStageCommand(rootOpts *RootOptions, prStage bool) *cobra.Command {
 			} else if err := requireIssueWorkspace(state); err != nil {
 				return err
 			}
-			iss, unit, err := loadWorkUnit(ctx, tr, issue)
+			iss, unit, err := loadWorkUnit(ctx, tr, issue, root, state)
 			if err != nil {
 				return err
 			}

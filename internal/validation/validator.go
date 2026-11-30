@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -732,14 +733,19 @@ type checkRunner struct {
 	runOCI         func(context.Context, string, time.Duration, io.Writer, io.Writer) error
 }
 
+func (r *checkRunner) usesSharedCheckout() bool {
+	return r.runnerIsolated || r.execution.Mode != contract.ExecutionIsolated
+}
+
 // run executes command under ctx, which the caller bounds by duration.
 func (r *checkRunner) run(ctx context.Context, command string, duration time.Duration, stdout, stderr io.Writer) error {
 	if r.runCommand != nil {
 		return r.runCommand(ctx, command, duration, stdout, stderr)
 	}
-	if r.runnerIsolated {
+	if r.usesSharedCheckout() {
 		return r.runOnHost(ctx, command, stdout, stderr)
-	} else if r.execution.Mode == contract.ExecutionIsolated && r.execution.Backend == contract.BackendNative {
+	}
+	if r.execution.Backend == contract.BackendNative {
 		caches := r.buildCaches
 		if !r.warmup && r.home != "" && !sandbox.NativeValidationReusesCache(r.cfg) {
 			var err error
@@ -748,20 +754,40 @@ func (r *checkRunner) run(ctx context.Context, command string, duration time.Dur
 			}
 		}
 		return sandbox.RunConfiguredNativeValidation(ctx, r.worktree, r.cfg, command, caches, r.deps, r.warmup, stdout, stderr)
-	} else if r.execution.Mode == contract.ExecutionIsolated {
-		if r.runOCI != nil {
-			return r.runOCI(ctx, command, duration, stdout, stderr)
-		}
-		return sandbox.RunWorker(ctx, r.worktree, "/bin/sh", []string{"-c", command}, sandbox.WorkerOptions{
-			Runtime: r.execution.ContainerRuntime, Image: r.execution.ContainerImage, Role: "validation", Timeout: duration, DiscardChanges: true,
-		}, nil, stdout, stderr)
 	}
-	return r.runOnHost(ctx, command, stdout, stderr)
+	if r.runOCI != nil {
+		return r.runOCI(ctx, command, duration, stdout, stderr)
+	}
+	return sandbox.RunWorker(ctx, r.worktree, "/bin/sh", []string{"-c", command}, sandbox.WorkerOptions{
+		Runtime: r.execution.ContainerRuntime, Image: r.execution.ContainerImage, Role: "validation", Timeout: duration, DiscardChanges: true,
+	}, nil, stdout, stderr)
 }
 
 type requiredCheckJob struct {
 	name, command string
 	budget        time.Duration
+}
+
+// Keep quoted and escaped text in its shell word so printed examples do not
+// look like commands. This recognizes literal recipes without expanding shell
+// syntax or inspecting called scripts.
+var requiredShellTokens = regexp.MustCompile(`#[^\n]*|(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\x60(?:[^\x60\\]|\\[\s\S])*\x60|\\[\s\S]|[^ \t\n;&|()<>'"\x60\\])+|[^ \t]`)
+
+func isNpmCICommand(command string) bool {
+	atStart, afterNpm := true, false
+	for _, token := range requiredShellTokens.FindAllString(command, -1) {
+		// A backslash-newline outside quotes continues the same shell word.
+		token = strings.ReplaceAll(token, "\\\n", "")
+		if token == "" {
+			continue
+		}
+		if afterNpm && token == "ci" {
+			return true
+		}
+		afterNpm = atStart && token == "npm"
+		atStart = len(token) == 1 && strings.Contains("\n;&|(", token)
+	}
+	return false
 }
 
 func requiredCheckParallelism(checks, cpus int) int {
@@ -774,7 +800,7 @@ func (r *checkRunner) usesScratchGoCache() bool {
 	if r.home == "" || len(r.buildCaches) == 0 {
 		return false
 	}
-	if r.runnerIsolated || r.execution.Mode != contract.ExecutionIsolated {
+	if r.usesSharedCheckout() {
 		return true
 	}
 	return r.execution.Backend == contract.BackendNative && !sandbox.NativeValidationReusesCache(r.cfg)
@@ -844,26 +870,61 @@ func (r *checkRunner) runRequiredChecks(ctx context.Context, jobs []requiredChec
 			goPrimed = make(chan struct{})
 		}
 	}
-	queue := make(chan int, len(jobs))
+	order := make([]int, 0, len(jobs))
 	if primer >= 0 {
-		queue <- primer
+		order = append(order, primer)
 		for i := range jobs {
 			if i != primer && !isGoToolCommand(jobs[i].command) {
-				queue <- i
+				order = append(order, i)
 			}
 		}
 		for i := range jobs {
 			if i != primer && isGoToolCommand(jobs[i].command) {
-				queue <- i
+				order = append(order, i)
 			}
 		}
 	} else {
 		for i := range jobs {
+			order = append(order, i)
+		}
+	}
+	queue := make(chan int, len(jobs))
+	var exclusive []int
+	if workers > 1 && r.usesSharedCheckout() {
+		for pos, i := range order {
+			if isNpmCICommand(jobs[i].command) {
+				exclusive = append(exclusive, pos)
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	dispatch := func() {
+		defer close(queue)
+		next := 0
+		for _, pos := range exclusive {
+			// Wait for the whole preceding group, then for the exclusive
+			// command's result, which includes host process cleanup.
+			group := order[next:pos]
+			for _, i := range group {
+				queue <- i
+			}
+			for _, i := range group {
+				<-results[i].done
+			}
+			i := order[pos]
+			queue <- i
+			<-results[i].done
+			next = pos + 1
+		}
+		for _, i := range order[next:] {
 			queue <- i
 		}
 	}
-	close(queue)
-	var wg sync.WaitGroup
+	if len(exclusive) == 0 {
+		dispatch()
+	} else {
+		wg.Go(dispatch)
+	}
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {

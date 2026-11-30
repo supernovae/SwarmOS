@@ -130,7 +130,7 @@ func newIssueCmd(rootOpts *RootOptions) *cobra.Command {
 		}
 		// Dimension advice is printed before approving so oversized work gets split
 		// first. It never blocks approval; ApproveTask stays authoritative.
-		assessment, assessmentErr := approvalDimensions(cmd, tr, rootOpts.resolveRepoRoot(), number)
+		assessment, assessmentErr := approvalDimensions(cmd, tr, mgr, rootOpts.resolveRepoRoot(), number)
 		advice := cmd.OutOrStdout()
 		if asJSON {
 			advice = cmd.ErrOrStderr()
@@ -152,7 +152,7 @@ func newIssueCmd(rootOpts *RootOptions) *cobra.Command {
 				if inspectErr != nil {
 					return fmt.Errorf("%w; inspect WorkUnit: %v", err, inspectErr)
 				}
-				wu, inspectErr := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
+				wu, inspectErr := mgr.ResolveWorkUnit(cmd.Context(), state, issue)
 				if inspectErr != nil {
 					return fmt.Errorf("%w; inspect WorkUnit: %v", err, inspectErr)
 				}
@@ -192,7 +192,7 @@ func newIssueCmd(rootOpts *RootOptions) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		tr, err := rootOpts.resolveTracker(cmd)
+		tr, mgr, _, err := rootOpts.resolveLeaseManager(cmd)
 		if err != nil {
 			return err
 		}
@@ -200,7 +200,7 @@ func newIssueCmd(rootOpts *RootOptions) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		wu, err := contract.ParseWorkUnitFromIssue(iss.Number, iss.Title, iss.Body)
+		wu, err := mgr.LoadWorkUnit(cmd.Context(), iss)
 		if err != nil {
 			return err
 		}
@@ -249,12 +249,12 @@ func assessDimensions(repoRoot string, wu *contract.WorkUnit) workflow.Dimension
 
 // approvalDimensions reads and parses the issue to assess its dimensions. An error only
 // means the advice is unavailable; approval decides validity on its own.
-func approvalDimensions(cmd *cobra.Command, tr tracker.Tracker, repoRoot string, number int) (workflow.DimensionAssessment, error) {
+func approvalDimensions(cmd *cobra.Command, tr tracker.Tracker, mgr *lease.Manager, repoRoot string, number int) (workflow.DimensionAssessment, error) {
 	iss, err := tr.GetIssue(cmd.Context(), number)
 	if err != nil {
 		return workflow.DimensionAssessment{}, err
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(iss.Number, iss.Title, iss.Body)
+	wu, err := mgr.LoadWorkUnit(cmd.Context(), iss)
 	if err != nil {
 		return workflow.DimensionAssessment{}, err
 	}

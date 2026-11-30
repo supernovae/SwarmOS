@@ -29,24 +29,10 @@ const (
 )
 
 var (
-	nonSlugRegex     = regexp.MustCompile(`[^a-z0-9]+`)
 	activeBlockRegex = regexp.MustCompile(`(?s)<!-- swarm:active:start -->.*?<!-- swarm:active:end -->(?:\r?\n){0,2}`)
 )
 
-func Slugify(title string) string {
-	s := strings.ToLower(strings.TrimSpace(title))
-	s = strings.TrimPrefix(s, "[swarm]")
-	s = strings.TrimSpace(s)
-	s = nonSlugRegex.ReplaceAllString(s, "-")
-	s = strings.Trim(s, "-")
-	if len(s) > 40 {
-		s = strings.Trim(s[:40], "-")
-	}
-	if s == "" {
-		return "workunit"
-	}
-	return s
-}
+func Slugify(title string) string { return contract.Slugify(title) }
 
 func WorktreePath(repoRoot string, issueNum int) string {
 	return filepath.Join(repoRoot, ".swarm", "worktrees", fmt.Sprintf("issue-%d", issueNum))
@@ -300,7 +286,8 @@ func ResolveTrustedDefaultContext(ctx context.Context, repoRoot, upstreamRemote 
 		}
 		return "", MissingUpstreamRemoteError(upstreamRemote)
 	}
-	return resolveAdvertisedDefault(ctx, repoRoot, upstreamRemote)
+	_, tip, err := ResolveTrustedTargetBranch(ctx, repoRoot, upstreamRemote, "")
+	return tip, err
 }
 
 func resolveAdvertisedDefault(ctx context.Context, repoRoot, upstreamRemote string) (string, error) {

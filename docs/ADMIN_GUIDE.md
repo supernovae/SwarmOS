@@ -104,6 +104,19 @@ swarm issue create --parent 10 --title "Add circuit breaker" \
   --write-path internal/api/circuit_breaker.go \
   --acceptance "Unit tests cover open/half-open transitions"
 ```
+#### Apply a reviewed revision to a draft child
+
+Keep the task’s stable `id` and publish the revised roadmap to the upstream default branch. Preview the full commit object ID to review the current issue text, contract changes, and any new siblings.
+
+```bash
+swarm repo plan --from ROADMAP.md --revision "$commit"
+swarm repo plan --from ROADMAP.md --revision "$commit" --apply --expect-preview "$preview_digest"
+```
+
+Use the digest printed by the preview. Each apply can revise one existing draft and add siblings. Apply preserves the existing issue number, title, and body, and updates the roadmap’s managed dependency links. Run `swarm issue approve <issue-number>` when the revised draft is ready for work. Approval and execution use the committed roadmap definition.
+
+If a publication is interrupted, rerun the apply with the same commit and preview digest. If the tracker could have created a sibling before losing its response, the command identifies the parent and task to reconcile. Verify the matching draft on the tracker before retrying.
+
 ### Option B: Scan, Import & Triage Open GitHub Issues (`--scan`)
 
 When users or teammates open raw, unstructured issues on GitHub, run `swarm repo plan --scan` to sense-make the open backlog against `.swarm/goals.md`, `.swarm/rules/`, and your codebase:

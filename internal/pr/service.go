@@ -296,7 +296,7 @@ func (s *Service) verifyLinkContext(ctx context.Context, pr *tracker.PullRequest
 	if err != nil {
 		return nil, err
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
+	wu, err := lease.ResolveLedgerWorkUnit(ctx, s.Root, st, issue)
 	if err != nil {
 		return nil, err
 	}
@@ -682,7 +682,7 @@ func (s *Service) requireApproval(ctx context.Context, r *Result, st *lease.Issu
 	if err != nil {
 		return nil, err
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
+	wu, err := lease.ResolveLedgerWorkUnit(ctx, s.Root, st, issue)
 	if err != nil {
 		return nil, err
 	}
@@ -1123,7 +1123,7 @@ func (s *Service) newResolver(ctx context.Context, r *Result, opts Options) (*re
 	if err != nil {
 		return nil, err
 	}
-	unit, err := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
+	unit, err := lease.ResolveLedgerWorkUnit(ctx, s.Root, r.State, issue)
 	if err != nil {
 		return nil, err
 	}
@@ -1270,7 +1270,7 @@ func (s *Service) Submit(ctx context.Context, number int) (result *Result, runEr
 		r.AcceptanceEvidenceWarnings = lease.RecordedAcceptanceWarnings(r.State, r.approvedAcceptance)
 		if !s.Fork {
 			p.Next("review evidence update")
-			if e := ProjectReviewEvidence(ctx, s.Tracker, r.State, number); e != nil {
+			if e := ProjectReviewEvidence(ctx, s.Tracker, r.State, number, s.Root); e != nil {
 				return r, fmt.Errorf("PR submitted; retry swarm pr submit %d to update review evidence: %w", number, e)
 			}
 			p.Next("rebase metadata update")
@@ -1388,7 +1388,7 @@ func (s *Service) Submit(ctx context.Context, number int) (result *Result, runEr
 		r.Status = "submitted"
 		if !s.Fork {
 			p.Next("review evidence update")
-			if e := ProjectReviewEvidence(ctx, s.Tracker, st, number); e != nil {
+			if e := ProjectReviewEvidence(ctx, s.Tracker, st, number, s.Root); e != nil {
 				return r, fmt.Errorf("PR submitted; retry swarm pr submit %d to update review evidence: %w", number, e)
 			}
 			p.Next("rebase metadata update")

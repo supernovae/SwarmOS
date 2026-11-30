@@ -154,12 +154,15 @@ func newStatusCmd(options *RootOptions) *cobra.Command {
 					provenance = append(provenance, state.Attestations...)
 				}
 				entry := issueStatus{PlanReplanLimit: new(int), Repository: target.Repo, Issue: issue, State: state, Provenance: provenance, RoleRuns: lease.RoleRuns(state)}
-				wu, parseErr := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
+				wu, parseErr := manager.ResolveWorkUnit(cmd.Context(), state, issue)
 				if parseErr == nil {
 					r := lease.RecordedReadiness(state, wu.Acceptance)
 					entry.Readiness = &r
 					entry.KnownGaps = lease.KnownGaps(state, wu)
 				} else {
+					if issueNumber != 0 && state != nil && (state.Roadmap != nil || state.RoadmapPending != "") {
+						return parseErr
+					}
 					wu = nil
 				}
 				if issueNumber != 0 && state != nil && state.Branch != "" {

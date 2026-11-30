@@ -414,10 +414,6 @@ func (e *Engine) preflight(ctx context.Context, opts WorkOptions, deferTaskAppro
 	if iss.IsParent() {
 		return nil, fmt.Errorf("issue #%d is a parent issue (Epic or swarm:parent) and cannot be claimed or executed as a WorkUnit", opts.IssueNumber)
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(iss.Number, iss.Title, iss.Body)
-	if err != nil {
-		return nil, err
-	}
 	state, err := e.LeaseManager.GetCurrentState(ctx, opts.IssueNumber)
 	if err != nil {
 		err = fmt.Errorf("read approved task state: %w", err)
@@ -425,6 +421,10 @@ func (e *Engine) preflight(ctx context.Context, opts WorkOptions, deferTaskAppro
 			// A task that was never approved has no coordination state.
 			return nil, &lease.TaskApprovalError{IssueNumber: opts.IssueNumber, Err: err}
 		}
+		return nil, err
+	}
+	wu, err := e.LeaseManager.ResolveWorkUnit(ctx, state, iss)
+	if err != nil {
 		return nil, err
 	}
 	if state == nil || state.BaseSHA == "" {
@@ -971,7 +971,7 @@ func (e *Engine) PrepareDecomposition(ctx context.Context, root string, n int, s
 	if parent.IsParent() {
 		return nil, fmt.Errorf("issue #%d is a parent issue (Epic or swarm:parent) and cannot be decomposed", n)
 	}
-	wu, err := contract.ParseWorkUnitFromIssueWithRoot(n, parent.Title, parent.Body, root)
+	wu, err := e.LeaseManager.LoadWorkUnit(ctx, parent)
 	if err != nil {
 		return nil, err
 	}
@@ -2077,7 +2077,7 @@ func (e *Engine) RunUpstreamPlanReview(ctx context.Context, o *lease.UpstreamPla
 	if err != nil {
 		return "", nil, err
 	}
-	wu, err := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
+	wu, err := e.LeaseManager.ResolveWorkUnit(ctx, st, issue)
 	if err != nil {
 		return "", nil, err
 	}

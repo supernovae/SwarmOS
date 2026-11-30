@@ -117,6 +117,9 @@ func newIssueEditCmd(opts *RootOptions) *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if err := boundIssueEdit(st, number); err != nil {
+			return err
+		}
 		newTitle, body, lintErr := contract.EditWorkUnitIssue(number, issue.Title, issue.Body, edit)
 		old, _ := contract.ParseWorkUnitFromIssue(number, issue.Title, issue.Body)
 		proposed, _ := contract.ParseWorkUnitFromIssue(number, newTitle, body)
@@ -210,6 +213,9 @@ func newIssueEditCmd(opts *RootOptions) *cobra.Command {
 		now = time.Now()
 		if opts.nowFn != nil {
 			now = opts.nowFn()
+		}
+		if err := boundIssueEdit(latestState, number); err != nil {
+			return err
 		}
 		if err = issueEditClaim(latestState, number, now); err != nil {
 			return err
@@ -323,4 +329,11 @@ func (v *emptyIntSliceValue) Set(s string) error {
 		return v.Value.(pflag.SliceValue).Replace(nil)
 	}
 	return v.Value.Set(s)
+}
+
+func boundIssueEdit(st *lease.IssueState, number int) error {
+	if st != nil && (st.Roadmap != nil || st.RoadmapPending != "") {
+		return fmt.Errorf("issue #%d has a Git-authoritative roadmap contract; commit the roadmap change upstream and review it with swarm repo plan --from <path> --revision <commit>", number)
+	}
+	return nil
 }

@@ -66,7 +66,7 @@ func newValidateCmd(options *RootOptions) *cobra.Command {
 			return fmt.Errorf("--base does not match the task's approved immutable base")
 		}
 		baseSHA = state.BaseSHA
-		_, unit, err := loadWorkUnit(ctx, tr, issue)
+		_, unit, err := loadWorkUnit(ctx, tr, issue, root, state)
 		if err != nil {
 			return err
 		}

@@ -241,7 +241,7 @@ func (s *Service) recoveryCommands(ctx context.Context, r *Result, rebase bool) 
 	issue, err := s.Tracker.GetIssue(ctx, r.IssueNumber)
 	var unit *contract.WorkUnit
 	if err == nil {
-		unit, err = contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
+		unit, err = lease.ResolveLedgerWorkUnit(ctx, s.Root, r.State, issue)
 	}
 	if err != nil || lease.VerifyApproval(r.State, unit) != nil {
 		if r.PR.BaseSHA != r.BaseSHA || !currentPRPlanPair(r.State) {

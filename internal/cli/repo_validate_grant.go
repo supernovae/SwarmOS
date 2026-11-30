@@ -100,7 +100,7 @@ func resolveHarnessGrant(ctx context.Context, options *RootOptions, cmd *cobra.C
 	if err := json.Unmarshal(raw, &st); err != nil {
 		return nil, fmt.Errorf("invalid authoritative state: %w", err)
 	}
-	_, unit, err := loadWorkUnit(ctx, tr, issue)
+	_, unit, err := loadWorkUnit(ctx, tr, issue, root, &st)
 	if err != nil {
 		return nil, err
 	}

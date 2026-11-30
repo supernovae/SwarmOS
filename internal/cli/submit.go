@@ -113,7 +113,7 @@ swarm issue review-plan approves the implementation plan, not the finished PR.`,
 			if err := requireIssueWorkspace(state); err != nil {
 				return err
 			}
-			iss, unit, err := loadWorkUnit(ctx, tr, issue)
+			iss, unit, err := loadWorkUnit(ctx, tr, issue, root, state)
 			if err != nil {
 				return err
 			}

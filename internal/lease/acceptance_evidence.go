@@ -223,7 +223,7 @@ func (m *Manager) RecordGapAcknowledgment(ctx context.Context, n int, owner, hea
 	if err != nil {
 		return nil, err
 	}
-	unit, err := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+	unit, err := m.ResolveWorkUnit(ctx, before, issue)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +243,7 @@ func (m *Manager) RecordGapAcknowledgment(ctx context.Context, n int, owner, hea
 		if err != nil {
 			return err
 		}
-		unit, err := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+		unit, err := m.ResolveWorkUnit(ctx, st, issue)
 		if err != nil {
 			return err
 		}
@@ -298,7 +298,7 @@ func (m *Manager) checkGapPublication(ctx context.Context, st *IssueState, check
 	if err != nil {
 		return err
 	}
-	unit, err := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
+	unit, err := m.ResolveWorkUnit(ctx, st, issue)
 	if err != nil {
 		return err
 	}

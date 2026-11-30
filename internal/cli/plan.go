@@ -9,7 +9,7 @@ import (
 )
 
 func newPlanCmd(rootOpts *RootOptions) *cobra.Command {
-	var fromFile string
+	var fromFile, revision, expectPreview string
 	var exportPath string
 	var scanOpen bool
 	var normalize bool
@@ -32,6 +32,12 @@ func newPlanCmd(rootOpts *RootOptions) *cobra.Command {
 					reportJSONFailure(cmd, asJSON, "project-plan", runErr)
 				}
 			}()
+			if cmd.Flags().Changed("revision") && revision == "" {
+				return fmt.Errorf("--revision requires a full commit object ID")
+			}
+			if cmd.Flags().Changed("expect-preview") && expectPreview == "" {
+				return fmt.Errorf("--expect-preview requires a preview digest")
+			}
 			if epic && (fromFile == "" || !apply || scanOpen) {
 				return fmt.Errorf("--epic requires --from and --apply, without --scan")
 			}
@@ -80,8 +86,9 @@ func newPlanCmd(rootOpts *RootOptions) *cobra.Command {
 			}
 			eng := workflow.NewEngineWithManagerOptions(repoRoot, tr, mgr, cfg, rootOpts.Fork, rootOpts.effectiveForkRemote(), rootOpts.engineOptions())
 			report, err := eng.RunProjectPlan(cmd.Context(), workflow.ProjectPlanOptions{
-				RepoRoot:     repoRoot,
-				FromFile:     fromFile,
+				RepoRoot: repoRoot,
+				FromFile: fromFile,
+				Revision: revision, ExpectPreview: expectPreview,
 				ScanOpen:     scanOpen,
 				Normalize:    normalize,
 				AgentName:    agentName,
@@ -127,6 +134,8 @@ func newPlanCmd(rootOpts *RootOptions) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&exportPath, "export", "", "Export project plan snapshot to a .yaml, .yml, or .json file")
+	cmd.Flags().StringVar(&revision, "revision", "", "Full upstream commit object ID for a reviewed roadmap revision")
+	cmd.Flags().StringVar(&expectPreview, "expect-preview", "", "Digest from the reviewed roadmap preview")
 	cmd.Flags().StringVar(&fromFile, "from", "", "Path to Markdown or YAML project roadmap/plan file")
 	cmd.Flags().BoolVar(&scanOpen, "scan", false, "Scan and triage open issues and pull requests against project goals and rules")
 	cmd.Flags().BoolVar(&normalize, "normalize", false, "When used with --scan --apply, convert unstructured raw issues into structured WorkUnit markdown")

@@ -477,6 +477,15 @@ func (g *GitHubTracker) ParentIssueNumber(ctx context.Context, childNumber int) 
 		}
 		return 0, fmt.Errorf("github ParentIssueNumber #%d: %w", childNumber, err)
 	}
+	if resp.HTMLURL != "" {
+		ref, err := IssueReference(resp.HTMLURL)
+		if err != nil || ref.Number != resp.Number || !strings.EqualFold(ref.Owner+"/"+ref.Repo, g.UpstreamRepo()) {
+			return 0, fmt.Errorf("github parent of issue #%d has a conflicting repository or issue identity", childNumber)
+		}
+	}
+	if resp.Number <= 0 {
+		return 0, fmt.Errorf("github parent of issue #%d has no issue number", childNumber)
+	}
 	return resp.Number, nil
 }
 

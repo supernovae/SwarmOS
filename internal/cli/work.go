@@ -302,7 +302,7 @@ func newWorkCmd(rootOpts *RootOptions) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				wu, err := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
+				wu, err := engine.LeaseManager.ResolveWorkUnit(cmd.Context(), result.State, issue)
 				if err != nil {
 					return err
 				}

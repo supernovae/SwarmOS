@@ -368,6 +368,7 @@ func TestCheckpointReleasedReapprovedRecovery(t *testing.T) {
 					invalid := append([]string{}, args...)
 					actor := tr
 					wantErr := ""
+					var wantCause error
 					switch scenario {
 					case "non-hex SHA":
 						invalid[5] = strings.Repeat("g", 40)
@@ -452,7 +453,8 @@ func TestCheckpointReleasedReapprovedRecovery(t *testing.T) {
 							}
 							mustIn(t, "issue", "approve", number)
 						}()
-						wantErr = "depends_on"
+						wantCause = lease.ErrDependenciesUnmet
+						wantErr = fmt.Sprintf("issue #%d is open", prerequisite.Number)
 					case "stale expected":
 						invalid[5] = base
 					case "short SHA":
@@ -507,7 +509,10 @@ func TestCheckpointReleasedReapprovedRecovery(t *testing.T) {
 						}
 						out, err := runAs(actor, invocation...)
 						if err == nil {
-							t.Fatalf("accepted invalid precondition: %s", out)
+							t.Fatalf("dry-run=%t accepted invalid precondition: %s", dry, out)
+						}
+						if wantCause != nil && !errors.Is(err, wantCause) {
+							t.Fatalf("dry-run=%t refused with %v, want error wrapping %v", dry, err, wantCause)
 						}
 						if !strings.Contains(err.Error(), wantErr) {
 							t.Fatalf("dry-run=%t refused for the wrong reason: %v", dry, err)

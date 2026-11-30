@@ -36,33 +36,44 @@ func (s *repairFaultStore) CompareAndSwapAndPublishExpected(ctx context.Context,
 	return s.publish(ctx, n, rev, raw, branch, head, predecessor)
 }
 
-func reservedRepairFixture(t *testing.T) (*reconciliationFixture, string, *repairFaultStore) {
+const repairFixtureReport = "Original repair report.\n"
+
+func newRepairOutputFixture(t *testing.T) (*reconciliationFixture, *repairFaultStore) {
 	t.Helper()
 	f := newReconciliationFixture(t, "false")
 	f.m.tracker = repairGitHubTracker{f.tr}
 	store := f.m.Store().(*coordination.GitStore)
 	wrapper := &repairFaultStore{GitStore: store, publish: store.CompareAndSwapAndPublishExpected}
 	f.m.SetStore(f.m.repoRoot, wrapper)
-	st, err := f.m.ReserveValidationRepair(t.Context(), f.n, "local-dev")
-	if err != nil {
-		t.Fatal(err)
-	}
 	f.git(f.path, "reset", "--hard", f.a)
 	f.write(f.path, "repaired.txt", "finished\n")
 	f.git(f.path, "add", "repaired.txt")
 	f.git(f.path, "commit", "-m", "reserved repair")
 	f.b = f.git(f.path, "rev-parse", "HEAD")
-	const report = "Original repair report.\n"
-	f.write(f.path, ".swarm/active/IMPLEMENTATION.md", report)
+	f.write(f.path, ".swarm/active/IMPLEMENTATION.md", repairFixtureReport)
+	return f, wrapper
+}
+
+func repairFixtureArtifact(st *IssueState, candidate string) contract.Artifact {
 	md := ReviewBindings(st)
-	md["head_sha"] = f.b
-	art := contract.Artifact{Type: contract.ArtifactImplementation, Producer: "mock:developer", Verdict: "PASS", Summary: "Repaired", Body: "Original repair report.", Metadata: md}
+	md["head_sha"] = candidate
+	return contract.Artifact{Type: contract.ArtifactImplementation, Producer: "mock:developer", Verdict: "PASS", Summary: "Repaired", Body: strings.TrimSpace(repairFixtureReport), Metadata: md}
+}
+
+func reservedRepairFixture(t *testing.T) (*reconciliationFixture, string, *repairFaultStore) {
+	t.Helper()
+	f, wrapper := newRepairOutputFixture(t)
+	st, err := f.m.ReserveValidationRepair(t.Context(), f.n, "local-dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	art := repairFixtureArtifact(st, f.b)
 	// Saving the result must succeed while the ledger cannot be read.
 	wrapper.loadErr = errors.New("ledger observation interrupted")
 	if _, err := f.m.SaveRepairCompletion(t.Context(), st, f.n, "local-dev", st.RepairRetryReservation.ID, f.b, "another observation", art); !errors.Is(err, ErrClaimFence) {
 		t.Fatalf("accepted a report that differed from the observation: %v", err)
 	}
-	selector, err := f.m.SaveRepairCompletion(t.Context(), st, f.n, "local-dev", st.RepairRetryReservation.ID, f.b, report, art)
+	selector, err := f.m.SaveRepairCompletion(t.Context(), st, f.n, "local-dev", st.RepairRetryReservation.ID, f.b, repairFixtureReport, art)
 	wrapper.loadErr = nil
 	if err != nil {
 		t.Fatal(err)

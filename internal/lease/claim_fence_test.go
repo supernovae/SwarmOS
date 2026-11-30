@@ -21,6 +21,8 @@ type claimFenceFixture struct {
 	state                             *IssueState
 	head, branch, a, b, decomposition string
 	prepared                          *CheckpointReconciliation
+	repair                            *reconciliationFixture
+	repairSelector                    string
 }
 type claimFenceWrite struct {
 	name string
@@ -105,6 +107,7 @@ var claimFenceInventory = map[string]string{
 	"RecordTrustedValidation":        "",
 	"RecordUpstreamPlanReview":       "authenticated review observation",
 	"RecoverCheckpointCompletion":    "",
+	"RecoverRepairCompletion":        "",
 	"RecoverCleanup":                 "cleanup reservation recovery",
 	"Release":                        "",
 	"Renew":                          "",
@@ -119,6 +122,7 @@ var claimFenceInventory = map[string]string{
 	"RetireCleanupLocalResources":    "cleanup operation token",
 	"Revoke":                         "independent maintainer revocation",
 	"SaveCheckpointCompletion":       "",
+	"SaveRepairCompletion":           "",
 	"SelectionStateReader":           "read-only advisory selection snapshot; never authorizes writes",
 	"SetHeartbeatTimerFunc":          "manager configuration only",
 	"SetNodeProfile":                 "manager configuration only",
@@ -129,6 +133,7 @@ var claimFenceInventory = map[string]string{
 	"SnapshotCleanup":                "read-only admission, observation or local binding; no durable state write",
 	"StartHeartbeat":                 "",
 	"Store":                          "read-only admission, observation or local binding; no durable state write",
+	"SupportsRepairCompletion":       "read-only backend capability query; no durable state write",
 	"UpdateAdvisoryReview":           "",
 	"UpdateArtifact":                 "",
 	"UpdatePhase":                    "",
@@ -288,11 +293,20 @@ func claimFenceWrites() []claimFenceWrite {
 			_, err := f.m.RecoverCheckpointCompletion(ctx, f.n, fenceOwner)
 			return err
 		}},
+		{"RecoverRepairCompletion", func(ctx context.Context, f *claimFenceFixture) error {
+			_, err := f.m.RecoverRepairCompletion(ctx, f.n, fenceOwner, f.repairSelector)
+			return err
+		}},
 		{"BeginPublicationAttempt", func(ctx context.Context, f *claimFenceFixture) error {
 			return f.m.BeginPublicationAttempt(ctx, f.n, fenceOwner)
 		}},
 		{"SaveCheckpointCompletion", func(ctx context.Context, f *claimFenceFixture) error {
 			return f.m.SaveCheckpointCompletion(ctx, f.n, fenceOwner, f.a, f.b, art(contract.ArtifactImplementation))
+		}},
+		{"SaveRepairCompletion", func(ctx context.Context, f *claimFenceFixture) error {
+			_, err := f.m.SaveRepairCompletion(ctx, f.state, f.n, fenceOwner, f.state.RepairRetryReservation.ID,
+				f.repair.b, repairFixtureReport, repairFixtureArtifact(f.state, f.repair.b))
+			return err
 		}},
 		{"ProvisionIssueWorkspace", func(ctx context.Context, f *claimFenceFixture) error {
 			_, _, err := f.m.ProvisionIssueWorkspace(ctx, f.state, fenceOwner, "test", "", f.branch, false)
@@ -340,6 +354,17 @@ func newClaimFenceFixture(t *testing.T, name, lifecycle string) *claimFenceFixtu
 	ctx := context.Background()
 	f := &claimFenceFixture{}
 	switch name {
+	case "RecoverRepairCompletion":
+		f.repair, f.repairSelector, _ = reservedRepairFixture(t)
+		f.m, f.n = f.repair.m, f.repair.n
+	case "SaveRepairCompletion":
+		f.repair, _ = newRepairOutputFixture(t)
+		f.m, f.n = f.repair.m, f.repair.n
+		if lifecycle != "superseded" {
+			if _, err := f.m.ReserveValidationRepair(ctx, f.n, fenceOwner); err != nil {
+				t.Fatal(err)
+			}
+		}
 	case "RecoverCheckpointCompletion", "ReconcileCheckpoint", "ReconcilePreparedCheckpoint", "RecordCheckpointPlan", "SaveCheckpointCompletion":
 		c := completionFixture(t, true)
 		f.m, f.n, f.head, f.branch, f.a, f.b = c.m, c.n, c.a, c.branch, c.a, c.b
@@ -430,6 +455,13 @@ func TestManagerClaimScopedWritesRejectStaleClaim(t *testing.T) {
 						}
 						f.decomposition = st.Decomposition.ID
 					}
+					// Save takes an admitted snapshot. Give the successor its own
+					// valid reservation before rebinding the manager to stale A.
+					if row.name == "SaveRepairCompletion" && lifecycle == "superseded" {
+						if _, err := m.ReserveValidationRepair(ctx, n, fenceOwner); err != nil {
+							t.Fatal(err)
+						}
+					}
 					m.BindClaim(n, first.ClaimID)
 					before, revision, err := m.Store().Load(ctx, n)
 					if err != nil {
@@ -441,6 +473,22 @@ func TestManagerClaimScopedWritesRejectStaleClaim(t *testing.T) {
 					}
 					if lifecycle == "superseded" && (old.Lease.ClaimID == first.ClaimID || old.Lease.Status != "active") {
 						t.Fatal("successor missing before call")
+					}
+					if row.name == "SaveRepairCompletion" {
+						reservation := old.RepairRetryReservation
+						if reservation == nil {
+							t.Fatal("repair reservation missing before call")
+						}
+						binding := repairCompletionBinding{*reservation, old.ValidationRepairKey, old.ValidationRepairCount}
+						if !binding.matches(&old) {
+							t.Fatal("repair reservation does not match the supplied snapshot")
+						}
+						f.state = &old
+					}
+					var repairBranch string
+					if f.repair != nil {
+						requireFenceRepairReceipt(t, f)
+						repairBranch = f.repair.git(f.repair.remote, "rev-parse", "refs/heads/"+f.repair.branch)
 					}
 					if err := row.call(ctx, f); !errors.Is(err, ErrClaimFence) {
 						t.Fatalf("stale write error = %v; want ErrClaimFence", err)
@@ -459,9 +507,26 @@ func TestManagerClaimScopedWritesRejectStaleClaim(t *testing.T) {
 					if current.Lease.ClaimID != old.Lease.ClaimID || current.Lease.Owner != old.Lease.Owner || current.Lease.Status != old.Lease.Status || !current.Lease.ExpiresAt.Equal(old.Lease.ExpiresAt) {
 						t.Fatal("refused write changed lease")
 					}
+					if f.repair != nil {
+						requireFenceRepairReceipt(t, f)
+						if head := f.repair.git(f.repair.remote, "rev-parse", "refs/heads/"+f.repair.branch); head != repairBranch {
+							t.Fatal("refused write changed the remote repair branch")
+						}
+					}
 				})
 			}
 		})
+	}
+}
+
+func requireFenceRepairReceipt(t *testing.T, f *claimFenceFixture) {
+	t.Helper()
+	receipt, err := f.m.InspectCheckpointCompletion(t.Context(), f.n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.repairSelector == "" && receipt != nil || receipt.RepairSelector() != f.repairSelector {
+		t.Fatalf("repair receipt = %q; want %q", receipt.RepairSelector(), f.repairSelector)
 	}
 }
 

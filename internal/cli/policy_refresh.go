@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/spf13/cobra"
+	"github.com/supernovae/swarmos/internal/contract"
 	"github.com/supernovae/swarmos/internal/harness"
 	"github.com/supernovae/swarmos/internal/lease"
 	"github.com/supernovae/swarmos/internal/tracker"
@@ -27,7 +28,11 @@ func (o *RootOptions) resolvePolicyRefresh(cmd *cobra.Command) (tracker.Tracker,
 	if err != nil {
 		return nil, nil, err
 	}
-	tr, err := o.resolveTrackerBackend(root, cfg.Tracker)
+	backend, err := contract.ResolveTracker(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	tr, err := o.resolveTrackerBackend(root, backend)
 	if err != nil {
 		return nil, nil, err
 	}

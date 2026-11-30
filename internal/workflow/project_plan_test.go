@@ -2024,6 +2024,7 @@ func testRoadmapRevisionGitHubProjection(t *testing.T, target string) {
 	}
 	edges[childNumber] = []map[string]any{relation(2, "octo/swarm", 1002), relation(2, "other/repo", 2002), relation(50, "octo/swarm", 1050)}
 	creates, patches, attemptedLinks, removed := 0, 0, 0, 0
+	trackerWrites := 0
 	var edited, observed, nativeLinks int
 	var editedBody string
 	edit := func(n int) {
@@ -2032,6 +2033,9 @@ func testRoadmapRevisionGitHubProjection(t *testing.T, target string) {
 		issues[n]["body"] = editedBody
 	}
 	client, err := api.NewRESTClient(api.ClientOptions{Host: "github.com", AuthToken: "fixture", Transport: parentPlanTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet {
+			trackerWrites++
+		}
 		rec := httptest.NewRecorder()
 		rec.Header().Set("Content-Type", "application/json")
 		path := strings.TrimPrefix(r.URL.Path, "/repos/octo/swarm")
@@ -2286,6 +2290,27 @@ func testRoadmapRevisionGitHubProjection(t *testing.T, target string) {
 	}
 	if err != nil || rev != replay || creates != 1 || patches != 0 || nativeLinks != 1 || attemptedLinks != wantAttempts || removed != 1 || len(edges[childNumber]) != 3 || parents[4] != 1 {
 		t.Fatalf("projection replay changed identity or lost edges: rev %q -> %q creates=%d patches=%d links=%d edges=%v parents=%v err=%v", rev, replay, creates, patches, attemptedLinks, edges, parents, err)
+	}
+	if interruptSiblingLink {
+		// A completed replay must verify the live link even though recovery
+		// normalized the parent when computing the reviewed digest.
+		delete(parents, 4)
+		writesBefore := trackerWrites
+		if _, err := eng.RunProjectPlan(ctx, opts); err == nil || !strings.Contains(err.Error(), "issue #4 differs from its completed roadmap binding") {
+			t.Fatalf("expected an issue-specific binding refusal after removing the native parent link, got %v", err)
+		}
+		for _, issue := range []struct {
+			number int
+			rev    string
+		}{{1, rev}, {childNumber, childRev}, {4, siblingRev}} {
+			_, after, err := mgr.RoadmapState(ctx, issue.number)
+			if err != nil || after != issue.rev {
+				t.Errorf("refused replay changed issue #%d ledger revision: %q -> %q, %v", issue.number, issue.rev, after, err)
+			}
+		}
+		if trackerWrites != writesBefore || parents[4] != 0 {
+			t.Errorf("refused replay changed tracker state: writes %d -> %d, sibling parent #%d", writesBefore, trackerWrites, parents[4])
+		}
 	}
 }
 

@@ -70,7 +70,7 @@ type pulledWorkUnit struct {
 	Overlap       *overlapSelection
 }
 
-// overlapSelection explains how in-flight write overlap ordered a --next
+// overlapSelection explains how declared write overlap ordered a --next
 // selection. It is advisory: it reorders candidates but never refuses one.
 type overlapSelection struct {
 	workflow.TouchpointOverlap
@@ -80,9 +80,18 @@ type overlapSelection struct {
 	// InFlight is the number of active claims considered for comparison.
 	InFlight int `json:"in_flight"`
 	// Deferred lists candidates the ready order placed earlier that were
-	// moved behind this one because they overlap more in-flight work.
-	Deferred []int  `json:"deferred,omitempty"`
-	Reason   string `json:"reason"`
+	// moved behind this one because they have higher overlap scores.
+	Deferred  []int            `json:"deferred,omitempty"`
+	PRMatches []pendingPRMatch `json:"pr_matches,omitempty"`
+	Reason    string           `json:"reason"`
+	pending   int
+}
+
+type pendingPRMatch struct {
+	IssueNumber       int      `json:"issue_number"`
+	PRNumber          int      `json:"pr_number"`
+	Paths             []string `json:"paths"`
+	DeferredCandidate int      `json:"deferred_candidate,omitempty"`
 }
 
 func pullNextReadyIssue(ctx context.Context, cmd *cobra.Command, rootOpts *RootOptions, allRepos bool, opts workflow.WorkOptions, durOverride time.Duration) (*pulledWorkUnit, error) {
@@ -297,7 +306,7 @@ func pullNextReadyIssueResolved(ctx context.Context, cmd *cobra.Command, rootOpt
 				fmt.Fprintf(progressWriter(cmd), "Issue #%d: base %s -> %s\n", issue.Number, claimed.ClaimPreviousBase, claimed.BaseSHA)
 			}
 			overlap := overlaps[issue.Number]
-			if overlap.InFlight > 0 || !overlap.Complete {
+			if overlap.InFlight > 0 || overlap.pending > 0 || len(overlap.PRMatches) > 0 || !overlap.Complete {
 				fmt.Fprintf(progressWriter(cmd), "Issue #%d selected: %s\n", issue.Number, overlap.Reason)
 			}
 			setup := func() (*pulledWorkUnit, error) {
@@ -389,16 +398,80 @@ func (o *RootOptions) resolveTargets(allRepos bool) ([]registry.RepoEntry, error
 	}, nil
 }
 
-// orderByOverlap stable-sorts candidates (already in ready order) by how many
-// in-flight claims their declared writes overlap, so equal scores keep the
-// ready order. In-flight work is read from every open issue, ready or not,
-// with an active unexpired lease. Read failures other than cancellation degrade
-// to a warning and a partial signal. Eligibility shares the advisory snapshot;
-// claiming independently reads fresh state.
+const pendingPRLookupLimit = 20
+
+type pendingPRLink struct {
+	issue *tracker.Issue
+	state *lease.IssueState
+}
+
+// observePendingPR reports whether a recorded PR is pending and whether the
+// observation was conclusive. Terminal PRs need no head comparison.
+func observePendingPR(ctx context.Context, tr tracker.Tracker, upstream string, state *lease.IssueState) (pending, known bool) {
+	if upstream == "" || state.PRURL == "" || state.Branch == "" {
+		return false, false
+	}
+	pr, err := tr.GetPullRequest(ctx, state.PRNumber)
+	if err != nil || pr == nil || pr.Number != state.PRNumber || pr.HTMLURL != state.PRURL {
+		return false, false
+	}
+	branch := pr.Head
+	if _, suffix, ok := strings.Cut(branch, ":"); ok {
+		branch = suffix
+	}
+	if branch != state.Branch || !strings.EqualFold(pr.BaseRepo, upstream) ||
+		!strings.EqualFold(pr.HeadRepo, cmp.Or(state.ForkRepo, upstream)) {
+		return false, false
+	}
+	switch strings.ToLower(pr.State) {
+	case "closed":
+		return false, pr.Merged || pr.MergedAt == nil
+	case "open":
+		if pr.Merged || pr.MergedAt != nil {
+			return false, false
+		}
+		head := state.SubmittedHeadSHA
+		if head == "" && state.Lease.Status == "completed" && state.Lease.Phase == "submitted" {
+			head = state.HeadSHA
+		}
+		matches := pr.HeadSHA != "" && pr.HeadSHA == head
+		return matches, matches
+	default:
+		return false, false
+	}
+}
+
+// orderByOverlap stable-sorts ready candidates by the number of open issues
+// with overlapping writes from active leases or verified pending PRs. Only
+// the first 20 distinct linked PR numbers can be looked up in one pass, so
+// later links can remain unknown while earlier links stay in the population.
+// Eligibility shares the advisory snapshot. Claiming reads fresh state.
 func orderByOverlap(ctx context.Context, tr tracker.Tracker, readState func(context.Context, int) (*lease.IssueState, error), repoRoot string, issues []*tracker.Issue, now time.Time, stderr io.Writer) ([]*tracker.Issue, map[int]*overlapSelection, error) {
-	inFlight := make(map[int][]string)
+	active := make(map[int]bool)
+	contributors := make(map[int][]string)
+	links := make(map[int]map[int]pendingPRLink)
+	pending := make(map[int]int)
+	backend := tr.BackendName()
+	github := backend == "github" || strings.HasPrefix(backend, "github (")
 	complete, failed := true, 0
 	var firstErr error
+	var firstFailed int
+	recordFailure := func(n int, err error) {
+		failed++
+		if firstErr == nil || n < firstFailed {
+			firstErr, firstFailed = fmt.Errorf("#%d: %w", n, err), n
+		}
+	}
+	recordWrites := func(issue *tracker.Issue, state *lease.IssueState) {
+		contributors[issue.Number] = nil
+		wu, err := contract.ParseWorkUnitFromIssueWithRoot(issue.Number, issue.Title, issue.Body, repoRoot)
+		if err != nil {
+			recordFailure(issue.Number, err)
+		} else if contract.DigestWorkUnit(wu) == state.TaskDigest {
+			contributors[issue.Number] = wu.ExpectedWrites
+		}
+	}
+
 	open, listErr := tr.ListIssues(ctx, tracker.IssueFilter{State: "open"})
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
@@ -419,27 +492,58 @@ func orderByOverlap(ctx context.Context, tr tracker.Tracker, readState func(cont
 		if errors.Is(err, coordination.ErrNotFound) || err == nil && state == nil {
 			continue
 		}
-		if err == nil && (state.Lease.Status != "active" || !state.Lease.ExpiresAt.After(now)) {
-			continue
-		}
-		var wu *contract.WorkUnit
-		if err == nil {
-			inFlight[issue.Number] = nil
-			wu, err = contract.ParseWorkUnitFromIssueWithRoot(issue.Number, issue.Title, issue.Body, repoRoot)
-		} else {
-			complete = false
-		}
 		if err != nil {
-			failed++
-			firstErr = cmp.Or(firstErr, fmt.Errorf("#%d: %w", issue.Number, err))
+			complete = false
+			recordFailure(issue.Number, err)
 			continue
 		}
-		if contract.DigestWorkUnit(wu) == state.TaskDigest {
-			inFlight[issue.Number] = wu.ExpectedWrites
+		if state.Lease.Status == "active" && state.Lease.ExpiresAt.After(now) {
+			active[issue.Number] = true
+			recordWrites(issue, state)
+		}
+		if github && state.PRNumber > 0 {
+			if links[state.PRNumber] == nil {
+				links[state.PRNumber] = make(map[int]pendingPRLink)
+			}
+			links[state.PRNumber][issue.Number] = pendingPRLink{issue, state}
+		}
+	}
+
+	var upstream string
+	if provider, ok := tr.(interface{ UpstreamRepo() string }); github && ok {
+		upstream = provider.UpstreamRepo()
+	}
+	remaining := pendingPRLookupLimit
+	for _, pr := range slices.Sorted(maps.Keys(links)) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		linked := links[pr]
+		for n, link := range linked {
+			var isPending, known bool
+			if len(linked) == 1 && remaining > 0 {
+				remaining--
+				isPending, known = observePendingPR(ctx, tr, upstream, link.state)
+				if err := ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+			}
+			switch {
+			case !known:
+				complete = false
+				if !active[n] {
+					contributors[n] = nil
+				}
+			case isPending:
+				pending[n] = pr
+				if !active[n] {
+					recordWrites(link.issue, link.state)
+				}
+			}
 		}
 	}
 	if failed > 0 {
-		fmt.Fprintf(stderr, "warning: overlap scheduling signal is partial; %d in-flight issue(s) unreadable: %v\n", failed, firstErr)
+		fmt.Fprintf(stderr, "warning: overlap scheduling signal is partial; %d issue(s) unreadable: %v\n", failed, firstErr)
 	}
 
 	out := append([]*tracker.Issue(nil), issues...)
@@ -448,25 +552,52 @@ func orderByOverlap(ctx context.Context, tr tracker.Tracker, readState func(cont
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		active := inFlight
-		if _, ok := inFlight[issue.Number]; ok {
-			active = maps.Clone(inFlight)
-			delete(active, issue.Number)
+		peers := contributors
+		if _, ok := contributors[issue.Number]; ok {
+			peers = maps.Clone(contributors)
+			delete(peers, issue.Number)
 		}
 		var writes []string
 		if wu, err := contract.ParseWorkUnitFromIssueWithRoot(issue.Number, issue.Title, issue.Body, repoRoot); err == nil {
 			writes = wu.ExpectedWrites
 		}
-		overlap := workflow.AssessTouchpointOverlap(writes, active)
-		overlaps[issue.Number] = &overlapSelection{TouchpointOverlap: overlap, Complete: complete && len(overlap.UnknownWith) == 0, InFlight: len(active)}
+		overlap := workflow.AssessTouchpointOverlap(writes, peers)
+		o := &overlapSelection{
+			TouchpointOverlap: overlap,
+			Complete:          complete && len(overlap.UnknownWith) == 0,
+			InFlight:          len(active),
+			pending:           len(pending),
+		}
+		if active[issue.Number] {
+			o.InFlight--
+		}
+		if pending[issue.Number] != 0 {
+			o.pending--
+		}
+		for _, n := range overlap.Issues {
+			if pr := pending[n]; pr != 0 {
+				match := workflow.AssessTouchpointOverlap(writes, map[int][]string{n: peers[n]})
+				o.PRMatches = append(o.PRMatches, pendingPRMatch{IssueNumber: n, PRNumber: pr, Paths: match.Paths})
+			}
+		}
+		overlaps[issue.Number] = o
 	}
-	for i, issue := range out {
+	// Walk backwards so earlier candidates still contain only their direct matches.
+	for i := len(out) - 1; i >= 0; i-- {
+		issue := out[i]
 		o := overlaps[issue.Number]
 		for _, earlier := range out[:i] {
 			if overlaps[earlier.Number].Score > o.Score {
 				o.Deferred = append(o.Deferred, earlier.Number)
+				for _, match := range overlaps[earlier.Number].PRMatches {
+					match.DeferredCandidate = earlier.Number
+					o.PRMatches = append(o.PRMatches, match)
+				}
 			}
 		}
+		slices.SortFunc(o.PRMatches, func(a, b pendingPRMatch) int {
+			return cmp.Or(cmp.Compare(a.DeferredCandidate, b.DeferredCandidate), cmp.Compare(a.IssueNumber, b.IssueNumber))
+		})
 		o.Reason = overlapReason(o)
 		if listErr != nil {
 			o.Reason = "overlap signal unavailable; kept ready order"
@@ -481,16 +612,33 @@ func overlapReason(o *overlapSelection) string {
 	switch {
 	case o.Score == 0 && (!o.Complete || !o.WritesKnown):
 		reason = "overlap score 0; no confirmed overlaps with available write declarations"
+	case o.Score == 0 && o.pending > 0:
+		reason = fmt.Sprintf("overlap score 0; no declared write overlap with %d in-flight claim(s) or %d pending PR(s)", o.InFlight, o.pending)
 	case o.Score == 0:
 		reason = fmt.Sprintf("overlap score 0; no declared write overlap with %d in-flight claim(s)", o.InFlight)
+	case len(o.PRMatches) > 0 && o.PRMatches[0].DeferredCandidate == 0:
+		reason = fmt.Sprintf("overlap score %d; shares %s with issues %s; lower scores were tried first and ties keep ready order",
+			o.Score, strings.Join(o.Paths, ", "), issueRefs(o.Issues))
 	default:
 		reason = fmt.Sprintf("overlap score %d; shares %s with in-flight %s; lower scores were tried first and ties keep ready order",
 			o.Score, strings.Join(o.Paths, ", "), issueRefs(o.Issues))
 	}
 	if len(o.Deferred) > 0 {
-		reason += fmt.Sprintf("; preferred over %s, which overlap more in-flight work", issueRefs(o.Deferred))
+		if len(o.PRMatches) > 0 {
+			reason += fmt.Sprintf("; preferred over %s, which have higher overlap scores", issueRefs(o.Deferred))
+		} else {
+			reason += fmt.Sprintf("; preferred over %s, which overlap more in-flight work", issueRefs(o.Deferred))
+		}
 	} else if o.Score == 0 {
 		reason += "; ties keep ready order"
+	}
+	for _, match := range o.PRMatches {
+		if match.DeferredCandidate != 0 {
+			reason += fmt.Sprintf("; candidate #%d overlaps", match.DeferredCandidate)
+		} else {
+			reason += "; overlaps"
+		}
+		reason += fmt.Sprintf(" PR #%d for issue #%d on %s", match.PRNumber, match.IssueNumber, strings.Join(match.Paths, ", "))
 	}
 	if !o.WritesKnown {
 		reason += "; candidate write declaration is unknown"

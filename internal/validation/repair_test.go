@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/supernovae/swarmos/internal/contract"
+	"github.com/supernovae/swarmos/internal/storageuse"
 )
 
 const repairCheck = "  - name: test\n    command: go test -count=1 ./...\n    timeout: 5m\n"
@@ -188,7 +190,7 @@ func TestRerunCommand(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := rerunCommand(cmd, tt.failure)
+			got, err := rerunCommand(cmd, tt.failure, tt.failure.pkg)
 			if (err != nil) != tt.err || got != tt.want {
 				t.Fatalf("rerunCommand = %q, %v", got, err)
 			}
@@ -357,7 +359,7 @@ func TestClassifyTimeout(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	class, reason := classify(ctx, &checkRunner{}, &baseRerun{}, cmd, goFailure{"example.com/m/leaf", "TestNew"}, []string{"leaf/new_test.go"}, time.Minute)
+	class, reason := classify(ctx, &checkRunner{}, &baseRerun{}, cmd, nil, goFailure{"example.com/m/leaf", "TestNew"}, []string{"leaf/new_test.go"}, time.Minute)
 	if class != TestUnclassified || !strings.Contains(reason, "diagnosis time limit reached") {
 		t.Fatalf("timeout: %s %q", class, reason)
 	}
@@ -627,5 +629,189 @@ func TestRepairRetryWithoutRepair(t *testing.T) {
 	var missing *RepairSummary
 	if missing.RetryWithoutRepair() {
 		t.Fatal("nil eligible")
+	}
+}
+
+const scopedRepairCommand = "go test -timeout=10m ./internal/validation/... ./internal/harness/... ./internal/coordination/... ./internal/lease/... ./internal/contract/..."
+const scopedRepairDir = "internal/coordination/retry"
+const scopedRepairPackage = "example.com/m/" + scopedRepairDir
+const scopedRepairTestFile = scopedRepairDir + "/retry_test.go"
+const scopedRepairTest = `package fixture
+import "testing"
+func TestRetry(t *testing.T) {
+	t.Run("transport", func(t *testing.T) { t.Fatal("retry failed") })
+}
+`
+
+func scopedRepairChecks(command string) string {
+	return "  - name: core-regressions\n    command: '" + command + "'\n    timeout: 15m\n"
+}
+
+func scopedRepairFiles() map[string]string {
+	files := map[string]string{scopedRepairDir + "/retry.go": "package fixture\n"}
+	for _, dir := range []string{"validation", "harness", "lease", "contract"} {
+		files["internal/"+dir+"/fixture.go"] = "package fixture\n"
+	}
+	return files
+}
+
+func TestRepairScopedGoClassifiesSubtest(t *testing.T) {
+	for _, want := range []TestClassification{TestPreExisting, TestRegression} {
+		t.Run(string(want), func(t *testing.T) {
+			files := scopedRepairFiles()
+			files[scopedRepairTestFile] = scopedRepairTest
+			if want == TestRegression {
+				files[scopedRepairTestFile] = strings.Replace(scopedRepairTest, `t.Fatal("retry failed")`, "", 1)
+			}
+			repo, base := setupGoFastPassRepo(t, scopedRepairChecks(scopedRepairCommand), files)
+			if want == TestRegression {
+				commitRepoFile(t, repo, scopedRepairTestFile, scopedRepairTest)
+			} else {
+				commitRepoFile(t, repo, "docs/notes.md", "changed\n")
+			}
+			report := validateRepair(t, repo, base)
+			brief := readBrief(t, repo)
+			if len(report.Repair.Tests) != 2 {
+				t.Fatalf("expected parent and subtest: %+v", report.Repair)
+			}
+			names := []string{"TestRetry", "TestRetry/transport"}
+			for _, got := range report.Repair.Tests {
+				if got.Classification != want || got.Package != scopedRepairPackage || got.Check != "core-regressions" || !slices.Contains(names, got.Name) {
+					t.Fatalf("expected %s classification: %+v", want, got)
+				}
+				names = slices.DeleteFunc(names, func(name string) bool { return name == got.Name })
+				if line := string(want) + ": " + got.Name + " (" + got.Package + ") in core-regressions"; !strings.Contains(brief, line) {
+					t.Fatalf("brief lacks %q:\n%s", line, brief)
+				}
+			}
+			if report.Repair.AllPreExisting != (want == TestPreExisting) {
+				t.Fatalf("summary: %+v", report.Repair)
+			}
+			if report.Passed || report.Artifact.Verdict != "FAIL" || report.Artifact.Metadata["validation_report"] != "" ||
+				len(report.CheckOutcomes) != 1 || report.CheckOutcomes[0].Passed || report.CheckOutcomes[0].Command != scopedRepairCommand ||
+				report.CheckOutcomes[0].Name != "core-regressions" {
+				t.Fatalf("original failure or verdict changed: %+v", report)
+			}
+		})
+	}
+}
+
+func scopedRepairReport(t *testing.T, base, command, pkg, name string) *ValidationReport {
+	t.Helper()
+	var capture checkCapture
+	_, _ = io.WriteString(&capture, "--- FAIL: "+name+" (0.00s)\nFAIL\t"+pkg+"\t0.01s\n")
+	evidence := capture.evidence(command)
+	if !slices.Equal(evidence.tests, []goFailure{{pkg, name}}) || evidence.truncated {
+		t.Fatalf("fixture evidence was not attributed: %+v", evidence)
+	}
+	return &ValidationReport{BaseSHA: base, CheckOutcomes: []CheckRunOutcome{{
+		Name: "core-regressions", Command: command, ExitCode: 1, FailingTests: []string{name}, goFailures: evidence,
+	}}}
+}
+
+func TestRepairScopedGoRejectsRerun(t *testing.T) {
+	const exact = "go test -timeout=10m ./internal/coordination/retry"
+	const prefix = "example.com/m/"
+	for _, tc := range []struct {
+		name, pkg, command, policy string
+		dispatch                   bool
+	}{
+		{name: "recursive", pkg: scopedRepairPackage, dispatch: true},
+		{name: "recursive root", pkg: prefix + "internal/coordination", dispatch: true},
+		{name: "exact", pkg: scopedRepairPackage, command: exact, dispatch: true},
+		{name: "sibling", pkg: prefix + "internal/coordination-extra"},
+		{name: "exact descendant", pkg: scopedRepairPackage + "/x", command: exact},
+		{name: "foreign module", pkg: "example.com/other/" + scopedRepairDir},
+		{name: "wildcard output", pkg: scopedRepairPackage + "/*"},
+		{name: "ellipsis output", pkg: scopedRepairPackage + "/..."},
+		{name: "shell syntax", pkg: scopedRepairPackage, command: exact + "; true"},
+		{name: "unsupported flag", pkg: scopedRepairPackage, command: exact + " -exec=other"},
+		{name: "traversal selector", pkg: scopedRepairPackage, command: exact + " ./internal/../other"},
+		{name: "embedded ellipsis selector", pkg: scopedRepairPackage, command: exact + " ./internal/.../other"},
+		{name: "absolute selector", pkg: scopedRepairPackage, command: exact + " /internal/other"},
+		{name: "import selector", pkg: scopedRepairPackage, command: exact + " " + scopedRepairPackage},
+		{name: "policy mismatch", pkg: scopedRepairPackage, command: exact, policy: scopedRepairCommand},
+		{name: "excluded directory", pkg: prefix + "internal/coordination/testdata/x"},
+		{name: "symlinked directory", pkg: prefix + "internal/coordination/linked"},
+		{name: "nested module", pkg: prefix + "internal/coordination/nested/x"},
+		{name: "workspace override", pkg: scopedRepairPackage},
+		{name: "changed module path", pkg: scopedRepairPackage},
+		{name: "module ignore directive", pkg: scopedRepairPackage},
+		{name: "missing base directory", pkg: prefix + "internal/coordination/new"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			command := tc.command
+			if command == "" {
+				command = scopedRepairCommand
+			}
+			policy := tc.policy
+			if policy == "" {
+				policy = command
+			}
+			files := scopedRepairFiles()
+			for _, dir := range []string{"internal/coordination", "internal/coordination-extra", scopedRepairDir + "/x", "internal/coordination/testdata/x", "internal/other/real", "internal/coordination/nested/x"} {
+				files[dir+"/fixture.go"] = "package fixture\n"
+			}
+			files["internal/coordination/nested/go.mod"] = "module example.com/m/internal/coordination/nested\n\ngo 1.21\n"
+			if tc.name == "module ignore directive" {
+				files["go.mod"] = "module example.com/m\n\ngo 1.26\n\nignore ./internal/coordination/retry\n"
+			}
+			repo, base := setupGoFastPassRepo(t, scopedRepairChecks(policy), files)
+			switch tc.name {
+			case "symlinked directory":
+				link := "internal/coordination/linked"
+				if err := os.Symlink("../other/real", filepath.Join(repo, link)); err != nil {
+					t.Fatal(err)
+				}
+				runRepoGit(t, repo, "add", link)
+				runRepoGit(t, repo, "commit", "-m", "link package")
+				base = gitRevision(t, repo, "HEAD")
+			case "workspace override":
+				writeRepoFile(t, repo, "go.work", "go 1.21\nuse ./internal/coordination/nested\n")
+			case "changed module path":
+				writeRepoFile(t, repo, "go.mod", "module example.com/other\n\ngo 1.21\n")
+			case "missing base directory":
+				writeRepoFile(t, repo, "internal/coordination/new/fixture.go", "package fixture\n")
+			}
+			ctx, scope, err := storageuse.Ensure(t.Context(), repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := scope.Finish(); err != nil {
+					t.Error(err)
+				}
+			})
+			var calls []string
+			runner := &checkRunner{worktree: repo, runCommand: func(_ context.Context, command string, _ time.Duration, _, _ io.Writer) error {
+				calls = append(calls, command)
+				return nil
+			}}
+			summary := diagnoseRepair(ctx, runner, scopedRepairReport(t, base, command, tc.pkg, "TestRetry"))
+			if got := onlyTest(t, summary); got.Classification != TestUnclassified || got.Package != tc.pkg || got.Name != "TestRetry" {
+				t.Fatalf("diagnosis: %+v", got)
+			}
+			var want []string
+			if tc.dispatch {
+				want = []string{"go test -count=1 -v -timeout=10m -run '^TestRetry$' './" + strings.TrimPrefix(tc.pkg, prefix) + "'"}
+			}
+			if !slices.Equal(calls, want) {
+				t.Fatalf("reruns = %q, want %q: %+v", calls, want, summary.Tests)
+			}
+		})
+	}
+}
+
+func TestRepairScopedGoMissingBaseEvidence(t *testing.T) {
+	repo, base := setupGoFastPassRepo(t, scopedRepairChecks(scopedRepairCommand), scopedRepairFiles())
+	commitRepoFile(t, repo, scopedRepairTestFile, scopedRepairTest)
+	report := validateRepair(t, repo, base)
+	if len(report.Repair.Tests) != 2 || report.Repair.AllPreExisting {
+		t.Fatalf("diagnosis: %+v", report.Repair)
+	}
+	for _, got := range report.Repair.Tests {
+		if got.Classification != TestUnclassified || got.Reason != "base rerun: the test did not run" {
+			t.Fatalf("missing base evidence: %+v", got)
+		}
 	}
 }

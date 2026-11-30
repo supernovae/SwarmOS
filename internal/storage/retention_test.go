@@ -1891,7 +1891,7 @@ func TestReclamationBusyCompactionDoesNotStallOthers(t *testing.T) {
 
 func TestRetentionSnapshotSelectedLayout(t *testing.T) {
 	for _, layout := range []coordination.RefLayout{coordination.BranchLayout, coordination.HiddenLayout} {
-		for _, scenario := range []string{"selected", "counterpart", "missing-object", "fetch-failure", "invalid-trusted", "unreadable-trusted"} {
+		for _, scenario := range []string{"selected", "counterpart", "missing-object", "default-fetch-failure", "ledger-fetch-failure", "invalid-trusted", "unreadable-trusted"} {
 			t.Run(layout.Name()+"/"+scenario, func(t *testing.T) {
 				o, _, r, _, remote := backendReclaimLayoutFixture(t, "github", "native-scratch", layout)
 				root := o.Scopes[0].Root
@@ -1911,13 +1911,24 @@ func TestRetentionSnapshotSelectedLayout(t *testing.T) {
 				case "counterpart":
 					sha := git(remote, "rev-parse", layout.StateRef(1))
 					git(remote, "update-ref", layout.Counterpart().StateRef(1), sha)
-				case "fetch-failure":
+				case "default-fetch-failure", "ledger-fetch-failure":
 					realGit, err := exec.LookPath("git")
 					if err != nil {
 						t.Fatal(err)
 					}
+					// The trusted branch and ledger objects use distinct fetch targets.
+					fetchTarget := "+refs/heads/main:refs/remotes/origin/main"
+					if scenario == "ledger-fetch-failure" {
+						fetchTarget = git(remote, "rev-parse", layout.StateRef(1))
+					}
 					bin := t.TempDir()
-					script := "#!/bin/sh\nif [ \"$1 $2\" = 'fetch --no-tags' ]; then echo 'inventory fetch refused' >&2; exit 42; fi\nexec '" + realGit + "' \"$@\"\n"
+					script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = fetch ] && [ "${5-}" = '%s' ]; then
+    echo 'fixture fetch refused' >&2
+    exit 42
+fi
+exec '%s' "$@"
+`, fetchTarget, strings.ReplaceAll(realGit, "'", "'\\''"))
 					if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0700); err != nil {
 						t.Fatal(err)
 					}
@@ -1946,7 +1957,10 @@ func TestRetentionSnapshotSelectedLayout(t *testing.T) {
 					if err == nil {
 						t.Fatal("accepted incomplete authority")
 					}
-					if scenario == "fetch-failure" && err.Error() != "git fetch: exit status 42" {
+					if scenario == "ledger-fetch-failure" && err.Error() != "git fetch: exit status 42" {
+						t.Fatal(err)
+					}
+					if scenario == "default-fetch-failure" && (!strings.Contains(err.Error(), "resolve ledger namespace from upstream default branch") || !strings.Contains(err.Error(), "fixture fetch refused")) {
 						t.Fatal(err)
 					}
 					if scenario == "invalid-trusted" && (!strings.Contains(err.Error(), "resolve ledger namespace from upstream default branch") || !strings.Contains(err.Error(), "ledger_namespace")) {

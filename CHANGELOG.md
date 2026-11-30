@@ -4,6 +4,68 @@ Notable changes to SwarmOS, newest first. Upgrade `swarm` and rerun `swarm repo 
 
 ## Unreleased
 
+## v0.11.0
+
+- Configure workflow roles with the generated config and onboarding guide, and see the selected harness, model, effort and policy in doctor and issue work dry-runs.
+
+- Show when approved role routing differs from the target branch in direct GitHub issue work and dry-runs.
+
+- SwarmOS versions its managed role prompts. `swarm repo doctor` and direct `swarm issue work` report when to upgrade the scaffold or re-approve a WorkUnit.
+
+- Prepare supported project lockfiles and verify toolchains and offline packages in the selected Linux developer and tester environments before isolated issue work starts.
+
+- Explain why direct issue submit reruns required checks when it cannot reuse validation from issue work.
+
+- Give maintainers a local archive command for stale implementation receipts so they can recover preserved checkpoints after claim inputs change.
+
+- Preserve automatic planner retry outcomes across GitHub state-ref timeouts and let the original claim owner recover them without running the planner again.
+
+- Backlog waves schedule prerequisites before dependent issues that touch the same files and identify work blocked by dependency cycles.
+
+- Add expected write paths to WorkUnits so roadmap waves and worker selection can distinguish confirmed conflicts from unknown overlap.
+
+- Show recommended execution waves and scheduling reasons in issue decomposition previews.
+
+- Keep canceled or unverifiable prerequisites from unlocking dependent work.
+
+- Add a read-only weekly work report for GitHub and local repositories.
+
+- Add `swarm repo review-lesson` so maintainers can cite retrospective and Git evidence, preview a lesson change, and recheck its patch before applying it.
+
+- Preview and apply three-way upgrades for customized managed role prompts, and use Doctor to check committed guidance for WorkUnits pinned to earlier versions.
+
+- Compare backlog approvals with committed upstream policy and preview or refresh one WorkUnit while preserving its checkpoint.
+
+- Document a reproducible offline research brief and its optional follow-up roadmap.
+
+- Show parent completion and linked child outcomes in backlog scans.
+
+- Include verified pending pull requests when estimating declared write overlap for automatic GitHub issue selection.
+
+- Show paths outside a WorkUnit’s expected writes in numbered Git-backed issue status and in direct issue draft PR summaries.
+
+- Apply reviewed upstream Git roadmap revisions to existing draft issues while preserving tracker text and requiring separate approval of the revised WorkUnit.
+
+- Retry native required-check startup failures on the same checkpoint without spending a developer repair, even when the helper returns a process exit code.
+
+- Retry first WorkUnit approvals when an unrelated Git archive index update wins the atomic push race.
+
+- Prioritize the selected week in GitHub weekly reports and show unavailable counts when evidence is incomplete.
+
+- Retry transient initial Git state pushes when the expected object ID contains 401 or 403.
+
+- Classify failures from trusted multi-package Go checks against the approved base before assigning a repair.
+
+- Resume an imported developer repair from the original checkout after interrupted Git settlement, then continue with independent testing.
+
+- Fix `swarm repo policy-status` and `swarm issue refresh` to use the GitHub tracker by default when the committed upstream configuration omits `tracker`.
+
+- Run required checks that use npm ci exclusively when they share a validation checkout, including the rest of each install command.
+
+- Native Codex readiness probes now start with their own private, empty configuration directory.
+
+- Make the two-worker watch regression wait for both recorded handoffs before canceling the node.
+
 ## v0.10.0
 
 - Preserve GitHub request timeout errors across HTTP cancellation races and safe retry wrappers; timed-out writes stay single-attempt.

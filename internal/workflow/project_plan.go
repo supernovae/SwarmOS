@@ -137,6 +137,7 @@ type parentRollup struct {
 
 type ProjectPlanReport struct {
 	Revision       string         `yaml:"revision,omitempty" json:"revision,omitempty"`
+	Recovery       bool           `yaml:"recovery,omitempty" json:"recovery,omitempty"`
 	PreviewDigest  string         `yaml:"preview_digest,omitempty" json:"preview_digest,omitempty"`
 	RevisionDeltas []RoadmapDelta `yaml:"revision_deltas,omitempty" json:"revision_deltas,omitempty"`
 

@@ -1757,7 +1757,9 @@ func TestRoadmapRevisionPreviewApply(t *testing.T) {
 
 func TestRoadmapRevisionRefusals(t *testing.T) {
 	t.Run("approval wins exact CAS", func(t *testing.T) { testRoadmapReservationOrder(t, true) })
-	t.Run("pending wins exact CAS and preserves late tracker edit", func(t *testing.T) { testRoadmapReservationOrder(t, false) })
+	t.Run("reservation window refuses observed edit", func(t *testing.T) { testRoadmapReservationOrder(t, false) })
+	t.Run("cancelled reservation cleanup retries", func(t *testing.T) { testRoadmapReservationOrder(t, false, true) })
+	t.Run("edit after binding observation is preserved", testRoadmapPostObservationEdit)
 	t.Run("untrusted or missing source", testRoadmapUntrustedCommit)
 	t.Run("claim and approval win exact CAS", func(t *testing.T) { testRoadmapReservationOrder(t, true, true) })
 	t.Run("conflicting native parent", func(t *testing.T) {
@@ -1846,11 +1848,29 @@ func TestRoadmapRevisionRefusals(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			_, parentRev, err := e.LeaseManager.RoadmapState(ctx, report.ParentIssue.Number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, childRev, err := e.LeaseManager.RoadmapState(ctx, child.Number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			guard := &revisionMutationTracker{Tracker: tr}
+			e.Tracker = guard
 			if _, err := e.RunProjectPlan(ctx, opts); err == nil {
 				t.Fatal("accepted stale preview")
 			}
-			if all, err := tr.ListIssues(ctx, tracker.IssueFilter{State: "all"}); err != nil || len(all) != 2 {
-				t.Fatalf("refusal created issues: %+v %v", all, err)
+			_, parentAfter, err := e.LeaseManager.RoadmapState(ctx, report.ParentIssue.Number)
+			if err != nil || parentAfter != parentRev {
+				t.Fatalf("refusal changed parent ledger: %q -> %q, %v", parentRev, parentAfter, err)
+			}
+			_, childAfter, err := e.LeaseManager.RoadmapState(ctx, child.Number)
+			if err != nil || childAfter != childRev {
+				t.Fatalf("refusal changed child ledger: %q -> %q, %v", childRev, childAfter, err)
+			}
+			if guard.writes != 0 {
+				t.Fatalf("refusal made %d tracker mutations", guard.writes)
 			}
 		})
 	}
@@ -1904,6 +1924,17 @@ func TestRoadmapRevisionResume(t *testing.T) {
 			t.Fatalf("missing recovery guidance: %v", err)
 		}
 	}
+	if _, err := tr.UpdateIssueBody(ctx, child.Number, child.Body+"\nEdit during ambiguous create."); err != nil {
+		t.Fatal(err)
+	}
+	previewOpts := opts
+	previewOpts.Apply, previewOpts.ExpectPreview = false, ""
+	if _, err := e.RunProjectPlan(ctx, previewOpts); err == nil || !strings.Contains(err.Error(), "no verified creation number") {
+		t.Fatalf("recovery preview accepted an unknown creation: %v", err)
+	}
+	if _, err := tr.UpdateIssueBody(ctx, child.Number, child.Body); err != nil {
+		t.Fatal(err)
+	}
 	withLoss.hide = false
 	report, err = e.RunProjectPlan(ctx, opts)
 	if err != nil {
@@ -1952,6 +1983,12 @@ func TestRoadmapRevisionBootstrapComment(t *testing.T) {
 }
 
 func TestRoadmapRevisionGitHubProjection(t *testing.T) {
+	for _, target := range []string{"none", "existing", "sibling"} {
+		t.Run(target, func(t *testing.T) { testRoadmapRevisionGitHubProjection(t, target) })
+	}
+}
+
+func testRoadmapRevisionGitHubProjection(t *testing.T, target string) {
 	oldStep := "- id: old-prerequisite\n  title: Original prerequisite\n  objective: Establish the original prerequisite\n  acceptance: [Original prerequisite exists]\n"
 	before := oldStep + revisionFixtureBefore + "  depends_on: [1]\n"
 	after := oldStep + strings.Replace(revisionFixtureAfter, "depends_on: [1]", "depends_on: [2]", 1)
@@ -1985,6 +2022,13 @@ func TestRoadmapRevisionGitHubProjection(t *testing.T) {
 	}
 	edges[childNumber] = []map[string]any{relation(2, "octo/swarm", 1002), relation(2, "other/repo", 2002), relation(50, "octo/swarm", 1050)}
 	creates, patches, attemptedLinks, removed := 0, 0, 0, 0
+	var edited, observed, nativeLinks int
+	var editedBody string
+	edit := func(n int) {
+		edited = n
+		editedBody = issues[n]["body"].(string) + "\nManual edit before binding."
+		issues[n]["body"] = editedBody
+	}
 	client, err := api.NewRESTClient(api.ClientOptions{Host: "github.com", AuthToken: "fixture", Transport: parentPlanTransport(func(r *http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
 		rec.Header().Set("Content-Type", "application/json")
@@ -2024,6 +2068,9 @@ func TestRoadmapRevisionGitHubProjection(t *testing.T) {
 			n, _ := strconv.Atoi(parts[0])
 			switch {
 			case len(parts) == 1 && r.Method == "GET":
+				if n == edited {
+					observed++
+				}
 				result = issues[n]
 			case len(parts) == 1 && r.Method == "PATCH":
 				patches++
@@ -2051,6 +2098,10 @@ func TestRoadmapRevisionGitHubProjection(t *testing.T) {
 				}
 				child := req["sub_issue_id"] - 1000
 				parents[child] = n
+				nativeLinks++
+				if target == "sibling" {
+					edit(child)
+				}
 				result = issues[child]
 			case strings.HasSuffix(path, "/dependencies/blocked_by") && r.Method == "GET":
 				result = edges[n]
@@ -2060,7 +2111,7 @@ func TestRoadmapRevisionGitHubProjection(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 					t.Fatal(err)
 				}
-				if attemptedLinks == 1 {
+				if target != "sibling" && attemptedLinks == 1 {
 					rec.WriteHeader(500)
 					result = map[string]string{"message": "projection interrupted"}
 					break
@@ -2068,6 +2119,9 @@ func TestRoadmapRevisionGitHubProjection(t *testing.T) {
 				dep := req["issue_id"] - 1000
 				row := relation(dep, "octo/swarm", req["issue_id"])
 				edges[n] = append(edges[n], row)
+				if target == "existing" && edited == 0 {
+					edit(n)
+				}
 				result = row
 			case strings.HasSuffix(path, "/dependencies/blocked_by/1002") && r.Method == "DELETE":
 				removed++
@@ -2108,38 +2162,170 @@ func TestRoadmapRevisionGitHubProjection(t *testing.T) {
 	}
 
 	opts.Apply, opts.ExpectPreview = true, preview.PreviewDigest
-	if _, err := eng.RunProjectPlan(ctx, opts); err == nil || !strings.Contains(err.Error(), "projection interrupted") {
-		t.Fatalf("expected interrupted projection: %v", err)
+	if target != "sibling" {
+		if _, err := eng.RunProjectPlan(ctx, opts); err == nil || !strings.Contains(err.Error(), "projection interrupted") {
+			t.Fatalf("expected interrupted projection: %v", err)
+		}
+		st, _, err := mgr.RoadmapState(ctx, childNumber)
+		if err != nil || st.RoadmapPending == "" {
+			t.Fatalf("draft became usable during projection failure: %+v %v", st, err)
+		}
 	}
-	st, _, err := mgr.RoadmapState(ctx, childNumber)
-	if err != nil || st.RoadmapPending == "" {
-		t.Fatalf("draft became usable during projection failure: %+v %v", st, err)
-	}
-	if _, err := eng.RunProjectPlan(ctx, opts); err != nil {
+	_, err = eng.RunProjectPlan(ctx, opts)
+	if target != "none" {
+		if edited == 0 || observed == 0 || err == nil || !strings.Contains(err.Error(), fmt.Sprintf("issue #%d", edited)) {
+			t.Fatalf("expected refusal after observing edit: edited=%d reads=%d err=%v", edited, observed, err)
+		}
+		st, _, readErr := mgr.RoadmapState(ctx, edited)
+		if readErr != nil || st == nil || st.Roadmap != nil || st.RoadmapPending != opts.ExpectPreview || issues[edited]["body"] != editedBody {
+			t.Fatalf("observed edit changed draft binding or text: %+v %v", st, readErr)
+		}
+		parent, parentRev, readErr := mgr.RoadmapState(ctx, 1)
+		if readErr != nil || parent == nil || !parent.RoadmapPublication.Started || parent.RoadmapPublication.Complete ||
+			parent.RoadmapCreations[sha256Hex(opts.FromFile)+":"+sha256Hex("sibling")].Issue != 4 {
+			t.Fatalf("missing started journal or known creation: %+v %v", parent, readErr)
+		}
+		if target == "existing" {
+			sibling, _, err := mgr.RoadmapState(ctx, 4)
+			if err != nil || sibling == nil || sibling.Roadmap == nil {
+				t.Fatalf("missing earlier sibling binding: %+v %v", sibling, err)
+			}
+		}
+		if _, err := eng.RunProjectPlan(ctx, opts); err == nil {
+			t.Fatal("ordinary retry accepted observed drift")
+		}
+		previewOpts := opts
+		previewOpts.Apply, previewOpts.ExpectPreview = false, ""
+		if target == "existing" {
+			parents[edited] = 2
+			if _, err := eng.RunProjectPlan(ctx, previewOpts); err == nil || !strings.Contains(err.Error(), "conflicting parent") {
+				t.Fatalf("recovery accepted conflicting parent: %v", err)
+			}
+			parents[edited] = 1
+		} else {
+			issues[edited]["state"] = "closed"
+			if _, err := eng.RunProjectPlan(ctx, previewOpts); !errors.Is(err, lease.ErrClaimFence) {
+				t.Fatalf("recovery accepted closed draft: %v", err)
+			}
+			issues[edited]["state"] = "open"
+		}
+		recovery, err := eng.RunProjectPlan(ctx, previewOpts)
+		if err != nil || !recovery.Recovery || recovery.PreviewDigest == opts.ExpectPreview ||
+			len(recovery.RevisionDeltas) != 1 || recovery.RevisionDeltas[0].Issue.Body != editedBody ||
+			!strings.Contains(recovery.SummaryMarkdown, editedBody) || recovery.RevisionDeltas[0].Proposed.ID == "" {
+			t.Fatalf("recovery preview omitted draft text or proposed contract: %+v %v", recovery, err)
+		}
+		opts.ExpectPreview = recovery.PreviewDigest
+		editedBody += "\nA further edit."
+		issues[edited]["body"] = editedBody
+		if _, err := eng.RunProjectPlan(ctx, opts); err == nil {
+			t.Fatal("accepted stale recovery digest")
+		}
+		_, afterRead, err := mgr.RoadmapState(ctx, 1)
+		if err != nil || afterRead != parentRev || creates != 1 || patches != 0 || nativeLinks != 1 {
+			t.Fatalf("refusal or preview mutated publication: parent %s -> %s, %v", parentRev, afterRead, err)
+		}
+		recovery, err = eng.RunProjectPlan(ctx, previewOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts.ExpectPreview = recovery.PreviewDigest
+		if _, err := eng.RunProjectPlan(ctx, opts); err != nil {
+			t.Fatal(err)
+		}
+		st, _, err = mgr.RoadmapState(ctx, edited)
+		if err != nil || st.Roadmap == nil || st.RoadmapPending != "" || st.ApprovedBy != "" || issues[edited]["body"] != editedBody {
+			t.Fatalf("reviewed recovery lost text or draft state: %+v %v", st, err)
+		}
+	} else if err != nil {
 		t.Fatal(err)
 	}
 	_, rev, err := mgr.RoadmapState(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, childRev, err := mgr.RoadmapState(ctx, childNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, siblingRev, err := mgr.RoadmapState(ctx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := eng.RunProjectPlan(ctx, opts); err != nil {
 		t.Fatal(err)
 	}
+	_, replayChild, err := mgr.RoadmapState(ctx, childNumber)
+	if err != nil || childRev != replayChild {
+		t.Fatalf("replay changed existing child revision: %q -> %q, %v", childRev, replayChild, err)
+	}
+	_, replaySibling, err := mgr.RoadmapState(ctx, 4)
+	if err != nil || siblingRev != replaySibling {
+		t.Fatalf("replay changed sibling revision: %q -> %q, %v", siblingRev, replaySibling, err)
+	}
 	_, replay, err := mgr.RoadmapState(ctx, 1)
-	if err != nil || rev != replay || creates != 1 || patches != 0 || attemptedLinks != 2 || removed != 1 || len(edges[childNumber]) != 3 || parents[4] != 1 {
+	wantAttempts := 2
+	if target == "sibling" {
+		wantAttempts = 1
+	}
+	if err != nil || rev != replay || creates != 1 || patches != 0 || nativeLinks != 1 || attemptedLinks != wantAttempts || removed != 1 || len(edges[childNumber]) != 3 || parents[4] != 1 {
 		t.Fatalf("projection replay changed identity or lost edges: rev %q -> %q creates=%d patches=%d links=%d edges=%v parents=%v err=%v", rev, replay, creates, patches, attemptedLinks, edges, parents, err)
 	}
+}
+
+type revisionMutationTracker struct {
+	tracker.Tracker
+	writes int
+}
+
+func (r *revisionMutationTracker) CreateIssue(ctx context.Context, title, body string, labels []string) (*tracker.Issue, error) {
+	r.writes++
+	return r.Tracker.CreateIssue(ctx, title, body, labels)
+}
+
+func (r *revisionMutationTracker) LinkSubIssue(ctx context.Context, parent, child int) error {
+	r.writes++
+	return r.Tracker.LinkSubIssue(ctx, parent, child)
+}
+
+func (r *revisionMutationTracker) LinkBlockedBy(ctx context.Context, issue, dependency int) error {
+	r.writes++
+	return r.Tracker.LinkBlockedBy(ctx, issue, dependency)
+}
+
+func (r *revisionMutationTracker) UpdateIssueTitle(ctx context.Context, issue int, title string) (*tracker.Issue, error) {
+	r.writes++
+	return r.Tracker.UpdateIssueTitle(ctx, issue, title)
+}
+
+func (r *revisionMutationTracker) UpdateIssueBody(ctx context.Context, issue int, body string) (*tracker.Issue, error) {
+	r.writes++
+	return r.Tracker.UpdateIssueBody(ctx, issue, body)
 }
 
 type revisionCASStore struct {
 	coordination.Store
 	issue         int
 	before, after func()
+	beforeBinding func()
+	failRelease   bool
 }
 
 func (s *revisionCASStore) CompareAndSwap(ctx context.Context, n int, expected string, data []byte) (string, error) {
 	var candidate lease.IssueState
-	if n != s.issue || json.Unmarshal(data, &candidate) != nil || candidate.RoadmapPending == "" {
+	if n != s.issue || json.Unmarshal(data, &candidate) != nil {
+		return s.Store.CompareAndSwap(ctx, n, expected, data)
+	}
+	if candidate.RoadmapPending == "" {
+		if candidate.Roadmap != nil && s.beforeBinding != nil {
+			hook := s.beforeBinding
+			s.beforeBinding = nil
+			hook()
+		}
+		if candidate.Roadmap == nil && s.failRelease {
+			s.failRelease = false
+			return "", errors.New("interrupted reservation release")
+		}
 		return s.Store.CompareAndSwap(ctx, n, expected, data)
 	}
 	if hook := s.before; hook != nil {
@@ -2166,11 +2352,13 @@ func testRoadmapReservationOrder(t *testing.T, approvalWins bool, claim ...bool)
 	}
 	opts.Apply, opts.ExpectPreview = true, preview.PreviewDigest
 	original := e.LeaseManager
-	store := &revisionCASStore{Store: original.Store(), issue: child.Number}
-	maintainer := lease.NewManager(tr, e.Config.Security)
+	store := &revisionCASStore{Store: original.Store(), issue: child.Number, failRelease: !approvalWins && len(claim) > 0 && claim[0]}
+	guard := &revisionMutationTracker{Tracker: tr}
+	maintainer := lease.NewManager(guard, e.Config.Security)
 	maintainer.SetStore(root, store)
-	e.LeaseManager = maintainer
-	liveBody := child.Body + "\nAn edit after the final tracker observation."
+	e.Tracker, e.LeaseManager = guard, maintainer
+	liveBody := child.Body + "\nAn edit after the reservation observation."
+	var competitorRev string
 	if approvalWins {
 		store.before = func() {
 			if _, err := original.ApproveTask(ctx, child.Number, "maintainer"); err != nil {
@@ -2181,6 +2369,11 @@ func testRoadmapReservationOrder(t *testing.T, approvalWins bool, claim ...bool)
 					t.Fatal(err)
 				}
 			}
+			_, rev, err := original.RoadmapState(ctx, child.Number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			competitorRev = rev
 		}
 	} else {
 		store.before = func() {
@@ -2198,12 +2391,19 @@ func testRoadmapReservationOrder(t *testing.T, approvalWins bool, claim ...bool)
 		}
 	}
 	_, err = e.RunProjectPlan(ctx, opts)
-	st, _, readErr := original.RoadmapState(ctx, child.Number)
+	if guard.writes != 0 {
+		t.Fatalf("reservation refusal made %d tracker mutations", guard.writes)
+	}
+	st, childRev, readErr := original.RoadmapState(ctx, child.Number)
 	if readErr != nil {
 		t.Fatal(readErr)
 	}
+	parent, _, readErr := original.RoadmapState(ctx, preview.ParentIssue.Number)
+	if readErr != nil || parent == nil || !parent.RoadmapPublication.Cancelled || parent.RoadmapPublication.Started {
+		t.Fatalf("unstarted journal was not cancelled: %+v %v", parent, readErr)
+	}
 	if approvalWins {
-		if !errors.Is(err, lease.ErrClaimFence) || st.ApprovedBy != "maintainer" || st.Roadmap != nil || st.RoadmapPending != "" || len(claim) > 0 && claim[0] && st.Lease.Status != "active" {
+		if !errors.Is(err, lease.ErrClaimFence) || childRev != competitorRev || st.ApprovedBy != "maintainer" || st.Roadmap != nil || st.RoadmapPending != "" || len(claim) > 0 && claim[0] && st.Lease.Status != "active" {
 			t.Fatalf("approval race: %+v %v", st, err)
 		}
 		issues, err := tr.ListIssues(ctx, tracker.IssueFilter{State: "all"})
@@ -2212,12 +2412,89 @@ func testRoadmapReservationOrder(t *testing.T, approvalWins bool, claim ...bool)
 		}
 		return
 	}
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("issue #%d", child.Number)) {
+		t.Fatalf("expected reservation-window refusal: %v", err)
+	}
+
+	if len(claim) > 0 && claim[0] {
+		if !strings.Contains(err.Error(), "interrupted reservation release") || st.RoadmapPending != opts.ExpectPreview {
+			t.Fatalf("interrupted release lost the pending reservation: %+v %v", st, err)
+		}
+		if _, err := e.RunProjectPlan(ctx, opts); err == nil || !strings.Contains(err.Error(), "was cancelled") {
+			t.Fatalf("cleanup retry did not report cancellation: %v", err)
+		}
+		st, _, readErr = original.RoadmapState(ctx, child.Number)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+	}
+	live, err := tr.GetIssue(ctx, child.Number)
+	if err != nil || live.Body != liveBody || st.Roadmap != nil || st.RoadmapPending != "" {
+		t.Fatalf("reservation refusal lost the edit or retained a binding or token: %+v %v", st, err)
+	}
+	issues, err := tr.ListIssues(ctx, tracker.IssueFilter{State: "all"})
+	if err != nil || len(issues) != 2 {
+		t.Fatalf("reservation refusal created a sibling: %v %v", issues, err)
+	}
+
+	cancelledToken := opts.ExpectPreview
+	opts.Apply, opts.ExpectPreview = false, ""
+	fresh, err := e.RunProjectPlan(ctx, opts)
+	if err != nil || fresh.PreviewDigest == cancelledToken {
+		t.Fatalf("fresh preview did not reflect the edit: %+v %v", fresh, err)
+	}
+	opts.Apply, opts.ExpectPreview = true, fresh.PreviewDigest
+	store.after = func() {
+		_, rev, err := original.RoadmapState(ctx, child.Number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := original.SaveRoadmapDraft(ctx, child.Number, rev, preview.ParentIssue.Number, "", cancelledToken, nil, true); !errors.Is(err, lease.ErrClaimFence) {
+			t.Fatalf("stale cleanup did not fence the successor token: %v", err)
+		}
+	}
+	if _, err := e.RunProjectPlan(ctx, opts); err != nil || store.after != nil {
+		t.Fatalf("fresh apply did not finish under successor token: %v", err)
+	}
+
+}
+
+func testRoadmapPostObservationEdit(t *testing.T) {
+	root, e, tr, opts, child := setupRoadmapRevision(t)
+	ctx := t.Context()
+	preview, err := e.RunProjectPlan(ctx, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
+	body := child.Body + "\nEdit after final observation."
+	store := &revisionCASStore{Store: e.LeaseManager.Store(), issue: child.Number}
+	store.beforeBinding = func() {
+		if _, err := tr.UpdateIssueBody(ctx, child.Number, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	guard := &revisionMutationTracker{Tracker: tr}
+	e.Tracker = guard
+	e.LeaseManager = lease.NewManager(guard, e.Config.Security)
+	e.LeaseManager.SetStore(root, store)
+	opts.Apply, opts.ExpectPreview = true, preview.PreviewDigest
+	if _, err := e.RunProjectPlan(ctx, opts); err != nil || store.beforeBinding != nil {
+		t.Fatalf("binding did not preserve a post-observation edit: %v", err)
+	}
 	live, err := tr.GetIssue(ctx, child.Number)
-	if err != nil || live.Body != liveBody || st.Roadmap == nil || st.ApprovedBy != "" {
-		t.Fatalf("late edit lost or unapproved binding missing: %+v %v", st, err)
+	if err != nil || live.Body != body || live.Title != child.Title || guard.writes != 2 {
+		t.Fatalf("post-observation text or publication writes changed: %+v writes=%d %v", live, guard.writes, err)
+	}
+	st, _, err := e.LeaseManager.RoadmapState(ctx, child.Number)
+	if err != nil || st.Roadmap == nil || st.ApprovedBy != "" || st.RoadmapPending != "" {
+		t.Fatalf("binding did not leave an unapproved draft: %+v %v", st, err)
+	}
+	unit, err := e.LeaseManager.ResolveWorkUnit(ctx, st, live)
+	if err != nil || !slices.Equal(unit.Acceptance, []string{"Revised behavior works"}) {
+		t.Fatalf("binding did not resolve the reviewed Git contract: %+v %v", unit, err)
+	}
+	if _, err := e.LeaseManager.Acquire(ctx, child.Number, "maintainer", "mock", "plan", time.Hour, 1); err == nil {
+		t.Fatal("revised draft was claimable before approval")
 	}
 }
 

@@ -102,7 +102,13 @@ func (e *Engine) runRoadmapRevision(ctx context.Context, root string, opts Proje
 		recorded = parentState.RoadmapPublication
 	}
 	same := recorded != nil && recorded.Commit == oid && recorded.Path == source
-	resume := same && !recorded.Cancelled && (opts.ExpectPreview == recorded.Preview || !opts.Apply && !recorded.Complete)
+	if same && recorded.Cancelled && opts.Apply && opts.ExpectPreview == recorded.Preview {
+		if err := e.cancelUnstartedRoadmap(ctx, n, recorded); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("parent #%d publication was cancelled; run a fresh preview", n)
+	}
+	resume := same && !recorded.Cancelled && (recorded.Started || opts.ExpectPreview == recorded.Preview || !opts.Apply)
 	if recorded != nil && !recorded.Complete && !resume {
 		return nil, fmt.Errorf("parent #%d has an unfinished publication; resume commit %s with --expect-preview %s", n, recorded.Commit, recorded.Preview)
 	}
@@ -223,11 +229,16 @@ func (e *Engine) runRoadmapRevision(ctx context.Context, root string, opts Proje
 		if !keys[key] {
 			return nil, fmt.Errorf("issue #%d has an unmatched roadmap key %s; reconcile the stable identity before applying", child.issue.Number, key)
 		}
-		if resume && journal.Snapshots[child.issue.Number] != "" && journal.Snapshots[child.issue.Number] != lease.RoadmapIssueSnapshot(child.issue, child.parent) {
-			if !journal.Complete {
-				return nil, fmt.Errorf("issue #%d diverged during the pending publication for parent #%d; review its current text and links before reconciling the recorded intent %s", child.issue.Number, n, journal.Preview)
-			}
-			return nil, fmt.Errorf("issue #%d changed; review its tracker text and run a fresh preview", child.issue.Number)
+	}
+	readyLabel := ""
+	if e.Config != nil {
+		readyLabel = e.Config.Security.ReadyLabel
+	}
+	var recovery map[int]string
+	if resume {
+		recovery, err = e.reviewRoadmapRecovery(ctx, root, plan, n, parentState, children, readyLabel, opts, report)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if resume {
@@ -272,12 +283,12 @@ func (e *Engine) runRoadmapRevision(ctx context.Context, root string, opts Proje
 				if oldInput == contract.RoadmapInputDigest(unit) && slices.Equal(old.DependsOn, proposedDeps) {
 					continue
 				}
-				readyLabel := ""
-				if e.Config != nil {
-					readyLabel = e.Config.Security.ReadyLabel
-				}
 				if err := lease.RoadmapDraftAdmission(child.issue.Number, child.state, child.issue, readyLabel); err != nil {
 					return nil, err
+				}
+				if child.state != nil && child.state.RoadmapPending != "" &&
+					(recorded == nil || !recorded.Cancelled || child.state.RoadmapPending != recorded.Preview) {
+					return nil, fmt.Errorf("issue #%d has a pending roadmap revision; reconcile its publication first", child.issue.Number)
 				}
 				if child.parent != n {
 					return nil, fmt.Errorf("issue #%d has no verified link to parent #%d; reconcile the link first", child.issue.Number, n)
@@ -310,11 +321,19 @@ func (e *Engine) runRoadmapRevision(ctx context.Context, root string, opts Proje
 		}
 	}
 	report.PreviewDigest = journal.Preview
+	if len(recovery) > 0 {
+		payload, err := json.Marshal([]any{"roadmap-recovery", journal.Preview, steps, recovery})
+		if err != nil {
+			return nil, err
+		}
+		report.PreviewDigest = sha256Hex(string(payload))
+		report.Recovery = true
+	}
 	report.SummaryMarkdown = renderRoadmapRevision(report, opts.Apply)
 	if !opts.Apply {
 		return report, nil
 	}
-	if opts.ExpectPreview != journal.Preview {
+	if opts.ExpectPreview != report.PreviewDigest {
 		return nil, fmt.Errorf("roadmap preview for parent #%d changed; run a fresh preview and review the current tracker content", n)
 	}
 	if err := e.Tracker.Authorize(ctx, "edit-task"); err != nil {
@@ -324,21 +343,134 @@ func (e *Engine) runRoadmapRevision(ctx context.Context, root string, opts Proje
 		return nil, err
 	}
 	if resume && journal.Complete {
-		return report, e.verifyRoadmapReplay(ctx, n, sourceHash, plan, children, parentState)
+		return report, e.verifyRoadmapReplay(ctx, n, sourceHash, plan, children, parentState, steps)
 	}
 	if !resume && len(report.RevisionDeltas) == 0 {
 		return report, nil
 	}
 	if !resume {
+		if recorded != nil && recorded.Cancelled {
+			for number := range recorded.Changes {
+				child, _, err := e.LeaseManager.RoadmapState(ctx, number)
+				if err != nil {
+					return nil, err
+				}
+				if child != nil && child.RoadmapPending == recorded.Preview {
+					if err := e.cancelUnstartedRoadmap(ctx, n, recorded); err != nil {
+						return nil, err
+					}
+					return nil, fmt.Errorf("released cancelled reservation for issue #%d; run a fresh preview", number)
+				}
+			}
+		}
 		if err := e.LeaseManager.SaveRoadmapPublication(ctx, n, parentRev, journal, journal.Snapshots[n]); err != nil {
 			return nil, err
 		}
 	}
-	if err := e.applyReviewedRoadmap(ctx, plan, sourceHash, n, journal, children, steps, report); err != nil {
+	if err := e.applyReviewedRoadmap(ctx, plan, sourceHash, n, journal, children, steps, recovery, report); err != nil {
 		return nil, err
 	}
 	report.SummaryMarkdown = renderRoadmapRevision(report, true)
 	return report, nil
+}
+
+// reviewRoadmapRecovery checks live observations without changing the recorded intent.
+func (e *Engine) reviewRoadmapRecovery(ctx context.Context, root string, plan *contract.Roadmap, parent int, st *lease.IssueState, children map[string]revisionChild, readyLabel string, opts ProjectPlanOptions, report *ProjectPlanReport) (map[int]string, error) {
+	j := st.RoadmapPublication
+	source := sha256Hex(j.Path)
+	recovery := map[int]string{}
+	var unknown string
+	for _, unit := range plan.Units {
+		key := sha256Hex(unit.ID)
+		child, exists := children[key]
+		creation := st.RoadmapCreations[source+":"+key]
+		if !exists {
+			unknown = unit.ID
+			continue
+		}
+		n := child.issue.Number
+		snapshot := j.Snapshots[n]
+		_, changed := j.Changes[n]
+		var previous *contract.WorkUnit
+		if snapshot != "" {
+			if snapshot == lease.RoadmapIssueSnapshot(child.issue, child.parent) {
+				continue
+			}
+			if !j.Started {
+				err := fmt.Errorf("issue #%d changed before publication started; retry with --apply --expect-preview %s to cancel the reservation, then preview again", n, j.Preview)
+				if opts.Apply && opts.ExpectPreview == j.Preview {
+					return nil, errors.Join(err, e.cancelUnstartedRoadmap(ctx, parent, j))
+				}
+				return nil, err
+			}
+			if !changed || child.parent != parent || child.state == nil ||
+				(child.state.RoadmapPending != j.Preview && !completedRoadmapBinding(child.state, j)) {
+				return nil, fmt.Errorf("issue #%d differs from the recorded mapping or reservation; reconcile it before resuming", n)
+			}
+			if !completedRoadmapBinding(child.state, j) {
+				baseline := maps.Clone(children)
+				maps.DeleteFunc(baseline, func(_ string, child revisionChild) bool {
+					return j.Snapshots[child.issue.Number] == ""
+				})
+				previousUnits, err := e.roadmapBaselines(ctx, root, j.Path, j.Commit, parent, baseline)
+				if err != nil {
+					return nil, err
+				}
+				previous = previousUnits[key]
+			}
+		} else {
+			if creation.Issue > 0 && creation.Issue != n {
+				return nil, fmt.Errorf("issue #%d conflicts with the recorded sibling #%d for task %q", n, creation.Issue, unit.ID)
+			}
+			if creation.Issue != n || creation.Dispatching {
+				unknown = unit.ID
+				continue
+			}
+			if creation.Title == child.issue.Title && creation.Body == child.issue.Body {
+				continue
+			}
+			if !completedRoadmapBinding(child.state, j) {
+				marker, _, err := revisionChildMarker(creation.Body)
+				if err != nil || marker == nil || child.marker.inputHash != marker.inputHash || child.marker.bodyHash != marker.bodyHash {
+					return nil, fmt.Errorf("issue #%d roadmap marker differs from its recorded creation; reconcile its identity", n)
+				}
+			}
+		}
+		if child.state != nil && child.state.RoadmapPending != "" && child.state.RoadmapPending != j.Preview {
+			return nil, fmt.Errorf("issue #%d has a different publication reservation; reconcile it before recovery", n)
+		}
+		if err := lease.RoadmapDraftAdmission(n, child.state, child.issue, readyLabel); err != nil {
+			return nil, err
+		}
+		recovery[n] = lease.RoadmapIssueSnapshot(child.issue, child.parent)
+		report.RevisionDeltas = append(report.RevisionDeltas, RoadmapDelta{Key: unit.ID, Issue: child.issue, Previous: previous, Proposed: unit})
+	}
+	if len(recovery) == 0 {
+		return nil, nil
+	}
+	if unknown != "" {
+		return nil, fmt.Errorf("parent #%d has no verified creation number for task %q; reconcile its creation before reviewing drift", parent, unknown)
+	}
+	// Bind the digest to all drafts affected by this publication, including
+	// siblings whose creation text already matches.
+	for _, unit := range plan.Units {
+		child := children[sha256Hex(unit.ID)]
+		n := child.issue.Number
+		_, changed := j.Changes[n]
+		if recovery[n] != "" || (!changed && j.Snapshots[n] != "") {
+			continue
+		}
+		if !completedRoadmapBinding(child.state, j) {
+			if child.state != nil && child.state.RoadmapPending != "" && child.state.RoadmapPending != j.Preview {
+				return nil, fmt.Errorf("issue #%d has a different publication reservation; reconcile it before recovery", n)
+			}
+			if err := lease.RoadmapDraftAdmission(n, child.state, child.issue, readyLabel); err != nil {
+				return nil, err
+			}
+		}
+		recovery[n] = lease.RoadmapIssueSnapshot(child.issue, child.parent)
+	}
+	return recovery, nil
 }
 
 func revisionEpicMarker(body string) (*epicMarkerInfo, bool, error) {
@@ -666,7 +798,7 @@ func (e *Engine) createRoadmapChild(ctx context.Context, parent int, key, token,
 	return child, nil
 }
 
-func (e *Engine) applyReviewedRoadmap(ctx context.Context, plan *contract.Roadmap, source string, parent int, j *lease.RoadmapPublication, children map[string]revisionChild, steps map[int]int, report *ProjectPlanReport) error {
+func (e *Engine) applyReviewedRoadmap(ctx context.Context, plan *contract.Roadmap, source string, parent int, j *lease.RoadmapPublication, children map[string]revisionChild, steps map[int]int, recovery map[int]string, report *ProjectPlanReport) error {
 	mgr := e.LeaseManager
 	// Reserve every changed existing issue before creating or linking children.
 	for i, unit := range plan.Units {
@@ -710,14 +842,22 @@ func (e *Engine) applyReviewedRoadmap(ctx context.Context, plan *contract.Roadma
 			return fmt.Errorf("publish task %q: %w", unit.ID, err)
 		}
 		steps[i+1] = issue.Number
-		child, err = e.readRevisionChild(ctx, issue.Number, parent, source)
-		if err != nil {
-			return err
+		if !known {
+			child, err = e.readRevisionChild(ctx, issue.Number, parent, source)
+			if err != nil {
+				return err
+			}
 		}
-		if unit.Title != child.issue.Title || body != child.issue.Body {
-			return fmt.Errorf("created issue #%d changed; reconcile the publication under parent #%d", issue.Number, parent)
+		if recovery[issue.Number] == "" && (unit.Title != child.issue.Title || body != child.issue.Body) {
+			return fmt.Errorf("created issue #%d changed; run a fresh revision preview for parent #%d", issue.Number, parent)
 		}
-		if child.state == nil || child.state.RoadmapPending != j.Preview && !completedRoadmapBinding(child.state, j) {
+		if child.issue.Number != issue.Number || child.marker == nil || child.marker.keyHash != key {
+			return fmt.Errorf("issue #%d no longer matches sibling task %q under parent #%d", issue.Number, unit.ID, parent)
+		}
+		if completedRoadmapBinding(child.state, j) {
+			continue
+		}
+		if child.state == nil || child.state.RoadmapPending != j.Preview {
 			if err := mgr.SaveRoadmapDraft(ctx, issue.Number, child.revision, parent, lease.RoadmapIssueSnapshot(child.issue, child.parent), j.Preview, nil, false); err != nil {
 				return err
 			}
@@ -743,7 +883,15 @@ func (e *Engine) applyReviewedRoadmap(ctx context.Context, plan *contract.Roadma
 			return err
 		}
 		if completedRoadmapBinding(st, j) {
+			if err := e.verifyRoadmapBinding(ctx, parent, key, j, children[key], st, steps); err != nil {
+				return err
+			}
 			continue
+		}
+		child := children[key]
+		if st == nil || st.RoadmapPending != j.Preview ||
+			(child.state != nil && child.state.RoadmapPending == j.Preview && child.revision != rev) {
+			return fmt.Errorf("%w: issue #%d ledger changed; review the current publication", lease.ErrClaimFence, n)
 		}
 		b := &lease.RoadmapBinding{Commit: j.Commit, Path: j.Path, Source: source, Publication: j.Preview, Key: key, Parent: parent, Issue: n, Input: contract.RoadmapInputDigest(unit), Steps: steps}
 		resolved, err := b.Bind(plan)
@@ -753,14 +901,15 @@ func (e *Engine) applyReviewedRoadmap(ctx context.Context, plan *contract.Roadma
 		if err := reconcileRoadmapDependencies(ctx, e.Tracker, n, oldDeps, resolved.DependsOn); err != nil {
 			return err
 		}
-		linked, err := e.Tracker.ParentIssueNumber(ctx, n)
-		if err != nil {
-			return err
+		snapshot := j.Snapshots[n]
+		if reviewed := recovery[n]; reviewed != "" {
+			snapshot = reviewed
 		}
-		if linked != parent {
-			return fmt.Errorf("issue #%d has parent #%d after projection; expected #%d", n, linked, parent)
+		if snapshot == "" || child.parent == 0 {
+			// The sibling's reviewed text stays fixed while its native link is added.
+			snapshot = lease.RoadmapIssueSnapshot(child.issue, parent)
 		}
-		if err := mgr.SaveRoadmapDraft(ctx, n, rev, parent, "", j.Preview, b, false); err != nil {
+		if err := mgr.SaveRoadmapDraft(ctx, n, rev, parent, snapshot, j.Preview, b, false); err != nil {
 			return err
 		}
 	}
@@ -789,16 +938,18 @@ func (e *Engine) cancelUnstartedRoadmap(ctx context.Context, parent int, j *leas
 	if err != nil {
 		return err
 	}
-	if st == nil || st.RoadmapPublication == nil || st.RoadmapPublication.Preview != j.Preview || st.RoadmapPublication.Complete {
+	if st == nil || st.RoadmapPublication == nil || st.RoadmapPublication.Preview != j.Preview {
 		return nil
 	}
 	if st.RoadmapPublication.Started {
-		return nil
+		return fmt.Errorf("parent #%d publication has already started; run a recovery preview", parent)
 	}
-	cancelled := *j
-	cancelled.Complete, cancelled.Cancelled = true, true
-	if err := mgr.SaveRoadmapPublication(ctx, parent, rev, &cancelled, j.Snapshots[parent]); err != nil {
-		return err
+	if !st.RoadmapPublication.Cancelled {
+		cancelled := *j
+		cancelled.Complete, cancelled.Cancelled = true, true
+		if err := mgr.SaveRoadmapPublication(ctx, parent, rev, &cancelled, j.Snapshots[parent]); err != nil {
+			return err
+		}
 	}
 	for n := range j.Changes {
 		child, r, err := mgr.RoadmapState(ctx, n)
@@ -828,6 +979,24 @@ func (e *Engine) startRoadmapWrites(ctx context.Context, parent int, j *lease.Ro
 	if st.RoadmapPublication.Started {
 		return nil
 	}
+	for n := range j.Changes {
+		child, _, err := e.LeaseManager.RoadmapState(ctx, n)
+		if err != nil {
+			return err
+		}
+		linked, err := e.Tracker.ParentIssueNumber(ctx, n)
+		if err != nil {
+			return err
+		}
+		issue, err := e.Tracker.GetIssue(ctx, n)
+		if err != nil {
+			return err
+		}
+		if child == nil || child.RoadmapPending != j.Preview || linked != parent ||
+			lease.RoadmapIssueSnapshot(issue, linked) != j.Snapshots[n] {
+			return errors.Join(fmt.Errorf("%w: issue #%d changed before publication started; run a fresh preview after cancellation", lease.ErrClaimFence, n), e.cancelUnstartedRoadmap(ctx, parent, j))
+		}
+	}
 	started := *j
 	started.Started = true
 	if err := e.LeaseManager.SaveRoadmapPublication(ctx, parent, rev, &started, j.Snapshots[parent]); err != nil {
@@ -836,7 +1005,7 @@ func (e *Engine) startRoadmapWrites(ctx context.Context, parent int, j *lease.Ro
 	return nil
 }
 
-func (e *Engine) verifyRoadmapReplay(ctx context.Context, parent int, source string, plan *contract.Roadmap, children map[string]revisionChild, st *lease.IssueState) error {
+func (e *Engine) verifyRoadmapReplay(ctx context.Context, parent int, source string, plan *contract.Roadmap, children map[string]revisionChild, st *lease.IssueState, steps map[int]int) error {
 	j := st.RoadmapPublication
 	if j.Cancelled {
 		return fmt.Errorf("parent #%d publication was cancelled; run a fresh preview", parent)
@@ -851,22 +1020,35 @@ func (e *Engine) verifyRoadmapReplay(ctx context.Context, parent int, source str
 		if !changed && j.Snapshots[child.issue.Number] != "" {
 			continue
 		}
-		if child.parent != parent || !completedRoadmapBinding(child.state, j) {
-			return fmt.Errorf("issue #%d differs from completed publication; run a fresh preview", child.issue.Number)
-		}
 		if j.Snapshots[child.issue.Number] == "" {
 			created := st.RoadmapCreations[source+":"+key]
-			if created.Issue != child.issue.Number || created.Title != child.issue.Title || created.Body != child.issue.Body {
-				return fmt.Errorf("issue #%d creation snapshot changed; run a fresh preview", child.issue.Number)
+			if created.Issue != child.issue.Number || created.Dispatching {
+				return fmt.Errorf("issue #%d lacks matching creation evidence; reconcile its identity", child.issue.Number)
 			}
 		}
-		resolved, err := e.LeaseManager.ResolveWorkUnit(ctx, child.state, child.issue)
-		if err != nil {
+		if err := e.verifyRoadmapBinding(ctx, parent, key, j, child, child.state, steps); err != nil {
 			return err
 		}
-		if err := verifyRoadmapDependencies(ctx, e.Tracker, child.issue.Number, j.Changes[child.issue.Number], resolved.DependsOn); err != nil {
-			return fmt.Errorf("%w; run a fresh preview", err)
-		}
+	}
+	return nil
+}
+
+func (e *Engine) verifyRoadmapBinding(ctx context.Context, parent int, key string, j *lease.RoadmapPublication, child revisionChild, st *lease.IssueState, steps map[int]int) error {
+	n := child.issue.Number
+	linked, err := e.Tracker.ParentIssueNumber(ctx, n)
+	if err != nil {
+		return err
+	}
+	if linked != parent || !completedRoadmapBinding(st, j) || st.Roadmap.Key != key ||
+		st.Roadmap.Parent != parent || !maps.Equal(st.Roadmap.Steps, steps) {
+		return fmt.Errorf("issue #%d differs from its completed roadmap binding; reconcile its identity", n)
+	}
+	resolved, err := e.LeaseManager.ResolveWorkUnit(ctx, st, child.issue)
+	if err != nil {
+		return err
+	}
+	if err := verifyRoadmapDependencies(ctx, e.Tracker, n, j.Changes[n], resolved.DependsOn); err != nil {
+		return fmt.Errorf("%w; reconcile the native dependencies", err)
 	}
 	return nil
 }
@@ -874,9 +1056,15 @@ func (e *Engine) verifyRoadmapReplay(ctx context.Context, parent int, source str
 func renderRoadmapRevision(report *ProjectPlanReport, apply bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Reviewed roadmap for parent #%d\n\nCommit: `%s`\n\nPreview digest: `%s`\n", report.ParentIssue.Number, report.Revision, report.PreviewDigest)
+	if report.Recovery {
+		b.WriteString("\nReview the current tracker text to resume the recorded publication.\n")
+	}
 	for _, delta := range report.RevisionDeltas {
 		if delta.Issue != nil {
-			fmt.Fprintf(&b, "\n## Revise issue #%d (%s)\n\nCurrent title: %s\n\nCurrent body:\n\n%s\n\nPrevious contract:\n\n%s", delta.Issue.Number, delta.Key, delta.Issue.Title, delta.Issue.Body, contract.FormatIssueMarkdown(delta.Previous))
+			fmt.Fprintf(&b, "\n## Revise issue #%d (%s)\n\nCurrent title: %s\n\nCurrent body:\n\n%s\n", delta.Issue.Number, delta.Key, delta.Issue.Title, delta.Issue.Body)
+			if delta.Previous != nil {
+				fmt.Fprintf(&b, "\nPrevious contract:\n\n%s", contract.FormatIssueMarkdown(delta.Previous))
+			}
 		} else {
 			fmt.Fprintf(&b, "\n## Add sibling (%s)\n", delta.Key)
 		}

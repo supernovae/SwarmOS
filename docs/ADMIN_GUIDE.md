@@ -115,7 +115,7 @@ swarm repo plan --from ROADMAP.md --revision "$commit" --apply --expect-preview 
 
 Use the digest printed by the preview. Each apply can revise one existing draft and add siblings. Apply preserves the existing issue number, title, and body, and updates the roadmap’s managed dependency links. Run `swarm issue approve <issue-number>` when the revised draft is ready for work. Approval and execution use the committed roadmap definition.
 
-If a publication is interrupted, rerun the apply with the same commit and preview digest. If the tracker could have created a sibling before losing its response, the command identifies the parent and task to reconcile. Verify the matching draft on the tracker before retrying.
+If a publication is interrupted, rerun the apply with the same commit and preview digest. If a draft changed after publication started, run the preview again with the same `--from` and `--revision`. Review the current issue text and the proposed Git contract, then rerun with `--apply --expect-preview` and the new digest to finish the recorded publication. If the command reports an edit before publication started, retry the recorded apply to cancel its reservation, then preview the current draft. If a create response was lost, verify the matching draft on the tracker before retrying.
 
 ### Option B: Scan, Import & Triage Open GitHub Issues (`--scan`)
 

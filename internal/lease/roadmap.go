@@ -400,10 +400,14 @@ func (m *Manager) SaveRoadmapDraft(ctx context.Context, n int, rev string, paren
 		st = emptyRoadmapState(n)
 	}
 	journal := ps.RoadmapPublication
-	if release && st.RoadmapPending != token {
-		return ErrClaimFence
+	if release {
+		if _, changed := journal.Changes[n]; !journal.Cancelled || st.RoadmapPending != token || !changed {
+			return ErrClaimFence
+		}
+		st.RoadmapPending = ""
+		return m.roadmapCAS(ctx, n, rev, st)
 	}
-	if binding == nil && !release {
+	if binding == nil {
 		_, existing := journal.Changes[n]
 		if existing {
 			if journal.Revisions[n] != rev || journal.Snapshots[n] != snapshot {
@@ -423,8 +427,18 @@ func (m *Manager) SaveRoadmapDraft(ctx context.Context, n int, rev string, paren
 		}
 	}
 	if binding != nil {
-		if !ps.RoadmapPublication.Started {
-			return ErrClaimFence
+		if !journal.Started || snapshot == "" {
+			return fmt.Errorf("%w: issue #%d binding requires a started publication and reviewed snapshot", ErrClaimFence, n)
+		}
+		if _, existing := journal.Changes[n]; existing {
+			if st.Roadmap != nil && (st.Roadmap.Key != binding.Key || st.Roadmap.Parent != parent || st.Roadmap.Source != binding.Source) {
+				return fmt.Errorf("%w: issue #%d binding conflicts with its stable roadmap identity", ErrClaimFence, n)
+			}
+		} else {
+			creation := ps.RoadmapCreations[binding.Source+":"+binding.Key]
+			if creation.Issue != n || creation.Dispatching || journal.Snapshots[n] != "" {
+				return fmt.Errorf("%w: issue #%d binding has no matching sibling creation under parent #%d", ErrClaimFence, n, parent)
+			}
 		}
 		if binding.Parent != parent || binding.Issue != n || binding.Publication != token || binding.Commit != ps.RoadmapPublication.Commit || binding.Path != ps.RoadmapPublication.Path || st.RoadmapPending != token {
 			return fmt.Errorf("%w: issue #%d binding does not match the reserved revision", ErrClaimFence, n)
@@ -459,11 +473,9 @@ func (m *Manager) SaveRoadmapDraft(ctx context.Context, n int, rev string, paren
 		return fmt.Errorf("%w: issue #%d or its parent link changed; run a fresh preview", ErrClaimFence, n)
 	}
 	st.RoadmapPending = token
-	if binding != nil || release {
+	if binding != nil {
 		st.RoadmapPending = ""
-		if binding != nil {
-			st.Roadmap = binding
-		}
+		st.Roadmap = binding
 	}
 	return m.roadmapCAS(ctx, n, rev, st)
 }

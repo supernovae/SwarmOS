@@ -24,7 +24,7 @@ func newWorkCmd(rootOpts *RootOptions) *cobra.Command {
 	var roleInstructions workflow.WorkOptions
 	var headless, handoff, nextReady, allRepos, jsonOutput, dryRun bool
 	var progressOutput, planCheckpoint bool
-	var expectedHead, candidateHead, recoverPlanRetry string
+	var expectedHead, candidateHead, recoverPlanRetry, recoverRepair string
 	var outputFormat string
 	cmd := &cobra.Command{
 		Use:   "work [<issue-number>]",
@@ -39,6 +39,19 @@ func newWorkCmd(rootOpts *RootOptions) *cobra.Command {
 			}
 			if jsonOutput && outputFormat == "text" {
 				return fmt.Errorf("--json conflicts with --format=text")
+			}
+			if cmd.Flags().Changed("recover-repair") {
+				if phase != "implement" || len(args) != 1 || nextReady || allRepos || handoff || rootOpts.Fork || dryRun ||
+					cmd.Flags().Changed("recover-plan-retry") || cmd.Flags().Changed("plan-checkpoint") ||
+					cmd.Flags().Changed("expected-head") || cmd.Flags().Changed("candidate-head") ||
+					agentName != "" || plannerAgent != "" || reviewerAgent != "" || developerAgent != "" || testerAgent != "" || gate != "" ||
+					instructions != "" || roleInstructions.DeveloperInstructions != "" || roleInstructions.TesterInstructions != "" ||
+					roleInstructions.PlannerInstructions != "" || roleInstructions.ReviewerInstructions != "" {
+					return fmt.Errorf("--recover-repair requires an explicit direct issue and --phase implement without role overrides")
+				}
+				if len(recoverRepair) != 64 || strings.Trim(recoverRepair, "0123456789abcdef") != "" {
+					return fmt.Errorf("--recover-repair requires a full receipt SHA-256")
+				}
 			}
 			if cmd.Flags().Changed("recover-plan-retry") {
 				if recoverPlanRetry == "" || phase != "plan" || len(args) != 1 || nextReady || allRepos || handoff || rootOpts.Fork || dryRun || planCheckpoint || expectedHead != "" || candidateHead != "" {
@@ -77,12 +90,15 @@ func newWorkCmd(rootOpts *RootOptions) *cobra.Command {
 			if handoff && phase != "plan" && phase != "review" {
 				return fmt.Errorf("--handoff requires --phase plan or --phase review")
 			}
-			if jsonOutput && !headless && recoverPlanRetry == "" {
+			if jsonOutput && !headless && recoverPlanRetry == "" && recoverRepair == "" {
 				return fmt.Errorf("--json requires headless execution")
 			}
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) (runErr error) {
+			if recoverRepair != "" {
+				return runRepairRecovery(cmd, rootOpts, args[0], recoverRepair, jsonOutput)
+			}
 			if recoverPlanRetry != "" {
 				return runPlanRetryRecovery(cmd, rootOpts, args[0], recoverPlanRetry, jsonOutput)
 			}
@@ -166,9 +182,19 @@ func newWorkCmd(rootOpts *RootOptions) *cobra.Command {
 					return err
 				}
 				defer lease.UnlockClaim(lock)
+				var pendingRepair bool
+				if !rootOpts.Fork && mgr.SupportsRepairCompletion() {
+					receipt, inspectErr := mgr.InspectCheckpointCompletion(cmd.Context(), opts.IssueNumber)
+					if inspectErr != nil {
+						return workflow.RepairRecoveryAction(opts.IssueNumber, "", inspectErr)
+					}
+					pendingRepair = receipt.RepairSelector() != ""
+				}
 				if opts.ClaimID == "" {
 					claimID, tokenErr := lease.LoadClaimToken(opts.RepoRoot, opts.IssueNumber)
-					if tokenErr == nil {
+					if tokenErr == nil && pendingRepair {
+						opts.ClaimID = claimID
+					} else if tokenErr == nil {
 						state, err := engine.LeaseManager.GetCurrentState(cmd.Context(), opts.IssueNumber)
 						if err != nil {
 							return err
@@ -308,6 +334,7 @@ func newWorkCmd(rootOpts *RootOptions) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&recoverRepair, "recover-repair", "", "Settle a retained developer repair using its full receipt SHA-256")
 	cmd.Flags().StringVar(&recoverPlanRetry, "recover-plan-retry", "", "Settle a retained planner retry under its original claim")
 	cmd.Flags().BoolVar(&planCheckpoint, "plan-checkpoint", false, "Plan an explicitly selected preserved checkpoint without reconciling it")
 	cmd.Flags().StringVar(&expectedHead, "expected-head", "", "Full authoritative predecessor checkpoint SHA (requires --plan-checkpoint)")

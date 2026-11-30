@@ -2161,13 +2161,7 @@ func (m *Manager) RecordTrustedValidation(ctx context.Context, n int, owner stri
 }
 
 func (m *Manager) updateArtifact(ctx context.Context, n int, owner string, art contract.Artifact, advisory, trusted, implementation bool, eligibility ...func(*IssueState) error) (*IssueState, error) {
-	metadata := make(map[string]string, len(art.Metadata))
-	for k, v := range art.Metadata {
-		if !((art.Type == contract.ArtifactDesign || art.Type == contract.ArtifactTestPlan) && strings.HasPrefix(k, "checkpoint_plan_")) && k != "staged_by" && k != "harness_source" && k != "model_source" && !strings.HasPrefix(k, "validation_trusted_") && !strings.HasPrefix(k, "implementation_trusted_") {
-			metadata[k] = v
-		}
-	}
-	art.Metadata = metadata
+	art.Metadata = normalizeArtifactMetadata(art)
 	if m.gateway != nil {
 		artCopy := art
 		return m.gateway.Apply(ctx, ForkRequest{
@@ -2184,236 +2178,7 @@ func (m *Manager) updateArtifact(ctx context.Context, n int, owner string, art c
 				return err
 			}
 		}
-		if art.Metadata["production_mode"] == "interactive" {
-			actor, err := m.tracker.CurrentUser(ctx)
-			if err != nil {
-				return fmt.Errorf("authenticate interactive stager: %w", err)
-			}
-			if strings.TrimSpace(actor) == "" {
-				return fmt.Errorf("interactive stager identity is empty")
-			}
-			art.Metadata["staged_by"] = actor
-			art.Metadata["harness_source"] = "self-reported"
-			art.Metadata["model_source"] = "self-reported"
-		}
-		if implementation {
-			if directIssue(st) && (st.HumanPlanReview != nil || IncompletePlanPair(st)) {
-				return ErrPlanApprovalRequired
-			}
-			head, branch := implementationCheckpoint(st)
-			if art.Type != contract.ArtifactImplementation || art.Verdict != "PASS" || head == "" || art.Metadata["head_sha"] != head {
-				return fmt.Errorf("successful recorded implementation checkpoint required")
-			}
-			bindings := ReviewBindings(st)
-			if bindings["plan_digest"] == "" || bindings["test_plan_digest"] == "" {
-				return ErrPlanApprovalRequired
-			}
-			for k, v := range bindings {
-				if v == "" || art.Metadata[k] != v {
-					return fmt.Errorf("implementation binding mismatch: %s", k)
-				}
-			}
-			if st.EffectiveGate != contract.GateNone {
-				if err := verifyReviewBinding(st, st.EffectiveGate); err != nil {
-					return err
-				}
-			}
-			tree, err := m.implementationTree(ctx, head)
-			if err != nil {
-				return err
-			}
-			for k, v := range bindings {
-				art.Metadata["implementation_trusted_"+k] = v
-			}
-			art.Metadata["implementation_trusted_origin"] = "coordinator"
-			art.Metadata["implementation_trusted_issue"] = fmt.Sprint(n)
-			art.Metadata["implementation_trusted_owner"] = st.Lease.Owner
-			art.Metadata["implementation_trusted_claim"] = st.Lease.ClaimID
-			art.Metadata["implementation_trusted_head"] = head
-			art.Metadata["implementation_trusted_tree"] = tree
-			art.Metadata["implementation_trusted_branch"] = branch
-			art.Metadata["implementation_trusted_revision"] = implementationRevision(st)
-		}
-		if art.IssueNumber == 0 {
-			art.IssueNumber = n
-		}
-		if art.IssueNumber != n {
-			return fmt.Errorf("artifact issue identity mismatch")
-		}
-		if art.Version == 0 {
-			art.Version = 1
-		}
-		if art.ID == "" {
-			art.ID = fmt.Sprintf("art-%d-%s", n, art.Type)
-		}
-		if art.CreatedAt.IsZero() {
-			art.CreatedAt = m.nowFn()
-		}
-		for key := range art.Metadata {
-			if strings.HasPrefix(key, "upstream_review_") {
-				delete(art.Metadata, key)
-			}
-		}
-		if art.Type == contract.ArtifactReview {
-			if IncompletePlanPair(st) && (art.Metadata["kind"] != "human" || art.Verdict == "APPROVED") {
-				return ErrPlanApprovalRequired
-			}
-			if art.Metadata["kind"] == "human" && art.Verdict == "APPROVED" && directIssue(st) && st.HumanPlanReview != nil {
-				return fmt.Errorf("human approval requires RecordHumanReview: %w", ErrPlanApprovalRequired)
-			}
-			if err := m.checkCheckpointPlanObservation(ctx, st); err != nil {
-				return err
-			}
-			if art.Metadata == nil {
-				return fmt.Errorf("review approval metadata is required")
-			}
-			kind := art.Metadata["kind"]
-			if kind != "agent" && kind != "human" {
-				return fmt.Errorf("review kind must be agent or human")
-			}
-			actor, err := m.tracker.CurrentUser(ctx)
-			if err != nil || strings.TrimSpace(actor) == "" {
-				return fmt.Errorf("cannot authenticate review actor: %w", err)
-			}
-			art.Metadata["actor"] = actor
-			art.Metadata["review_source"] = "contributor"
-			if !advisory {
-				permission := "approve-task"
-				if kind == "human" {
-					permission = "review-human"
-				}
-				if err := m.tracker.Authorize(ctx, permission); err != nil {
-					return err
-				}
-				cfg, cfgErr := harness.LoadConfigAtContext(ctx, m.repoRoot, st.BaseSHA)
-				if cfgErr != nil {
-					return fmt.Errorf("load approved reviewer policy: %w", cfgErr)
-				}
-				if !matchesCollaboratorAllowlist(actor, cfg.Security.ReviewerCollaborators) {
-					return fmt.Errorf("actor %q is not in security.reviewer_collaborators", actor)
-				}
-				if kind == "agent" {
-					if err := checkAgentReviewer(cfg.Security, st, art.Metadata); err != nil {
-						return err
-					}
-				} else if err := checkHumanReviewer(cfg.Security, st, actor); err != nil {
-					return err
-				}
-				art.Metadata["review_source"] = "authenticated-" + kind
-			}
-			if !reviewBodyMatchesVerdict(art.Body, art.Verdict) {
-				return fmt.Errorf("review body must contain one exact first-line verdict matching its verdict field")
-			}
-			var plan, test *contract.Artifact
-			for i := range st.Artifacts {
-				switch st.Artifacts[i].Type {
-				case contract.ArtifactDesign:
-					plan = &st.Artifacts[i]
-				case contract.ArtifactTestPlan:
-					test = &st.Artifacts[i]
-				}
-			}
-			if plan == nil || test == nil {
-				return fmt.Errorf("review requires current design and test-plan artifacts")
-			}
-			st.ApprovalTransition = nil
-			st.CarryReason = ""
-			bindings := ReviewBindings(st)
-			if kind == "agent" && !advisory {
-				for key, expected := range bindings {
-					if expected == "" || art.Metadata[key] != expected {
-						return fmt.Errorf("%w: reviewed inputs changed (%s)", ErrPlanApprovalRequired, key)
-					}
-				}
-			}
-			for key, value := range bindings {
-				art.Metadata[key] = value
-			}
-		}
-		if art.Metadata == nil {
-			art.Metadata = make(map[string]string)
-		}
-		recordRoleRun(st, &art)
-		digest := hash(art.Body)
-		art.Metadata["content_sha256"] = digest
-		if err := contract.ValidateArtifact(&art); err != nil {
-			return err
-		}
-		if (art.Type == contract.ArtifactDesign || art.Type == contract.ArtifactTestPlan) &&
-			st.PRRevision != nil && st.PRRevision.Intent == "rebase" {
-			// Fresh planning supersedes rebase evidence before its provenance is recorded.
-			invalidatePRRevisionEvidence(st)
-			st.PRRevision.Intent = "work"
-			st.CarryReason = "new development requires plan review"
-		}
-		if harnessName := strings.TrimSpace(art.Metadata["harness"]); harnessName != "" {
-			role := strings.TrimSpace(art.Metadata["role"])
-			if role == "" {
-				switch art.Type {
-				case contract.ArtifactDesign, contract.ArtifactTestPlan:
-					role = "planner"
-				case contract.ArtifactReview:
-					role = "reviewer"
-				case contract.ArtifactImplementation:
-					role = "developer"
-				case contract.ArtifactValidation:
-					role = "tester"
-				}
-			}
-			agentName := strings.TrimSpace(art.Metadata["agent"])
-			if agentName == "" {
-				agentName = harnessName
-			}
-			RecordRoleAttestation(st, contract.RoleAttestation{
-				ProductionMode: art.Metadata["production_mode"],
-				StagedBy:       art.Metadata["staged_by"],
-				HarnessSource:  art.Metadata["harness_source"],
-				ModelSource:    art.Metadata["model_source"],
-				ExecutionMode:  art.Metadata["execution_mode"],
-				Authentication: art.Metadata["authentication"],
-				Role:           role,
-				Agent:          agentName,
-				Harness:        harnessName,
-				HarnessVersion: art.Metadata["harness_version"],
-				Model:          art.Metadata["model"],
-				Effort:         art.Metadata["effort"],
-				Sandbox:        art.Metadata["sandbox"],
-				ArtifactType:   string(art.Type),
-				ArtifactDigest: digest,
-			})
-		}
-		if art.Type == contract.ArtifactDesign || art.Type == contract.ArtifactTestPlan {
-			st.CompletePlan = nil
-			var kept []contract.Artifact
-			for _, a := range st.Artifacts {
-				if a.Type != contract.ArtifactReview {
-					kept = append(kept, a)
-				}
-			}
-			st.Artifacts = kept
-		}
-		if art.Type == contract.ArtifactImplementation {
-			st.RepairRetryReservation = nil
-		}
-		if art.Type == contract.ArtifactDesign || art.Type == contract.ArtifactTestPlan {
-			st.PlanRetryReservation = nil
-		}
-		if art.Type == contract.ArtifactValidation {
-			return m.insertValidationArtifact(st, n, art, trusted)
-		}
-		for i, a := range st.Artifacts {
-			if a.Type == art.Type {
-				art.Version = a.Version + 1
-				clearAttemptDiagnostic(st, art.Type)
-				st.Artifacts[i] = art
-				recordPlanReviewTransition(st, art, advisory)
-				return nil
-			}
-		}
-		clearAttemptDiagnostic(st, art.Type)
-		st.Artifacts = append(st.Artifacts, art)
-		recordPlanReviewTransition(st, art, advisory)
-		return nil
+		return m.prepareArtifact(ctx, st, n, art, advisory, trusted, implementation)
 	})
 	if err != nil {
 		return nil, err
@@ -2441,6 +2206,250 @@ func (m *Manager) updateArtifact(ctx context.Context, n int, owner string, art c
 		}
 	}
 	return st, nil
+}
+
+func normalizeArtifactMetadata(art contract.Artifact) map[string]string {
+	metadata := make(map[string]string, len(art.Metadata))
+	for k, v := range art.Metadata {
+		if !((art.Type == contract.ArtifactDesign || art.Type == contract.ArtifactTestPlan) && strings.HasPrefix(k, "checkpoint_plan_")) && k != "staged_by" && k != "harness_source" && k != "model_source" && !strings.HasPrefix(k, "validation_trusted_") && !strings.HasPrefix(k, "implementation_trusted_") {
+			metadata[k] = v
+		}
+	}
+	return metadata
+}
+
+// prepareArtifact inserts evidence into a pending coordinator state.
+func (m *Manager) prepareArtifact(ctx context.Context, st *IssueState, n int, art contract.Artifact, advisory, trusted, implementation bool) error {
+	if art.Metadata["production_mode"] == "interactive" {
+		actor, err := m.tracker.CurrentUser(ctx)
+		if err != nil {
+			return fmt.Errorf("authenticate interactive stager: %w", err)
+		}
+		if strings.TrimSpace(actor) == "" {
+			return fmt.Errorf("interactive stager identity is empty")
+		}
+		art.Metadata["staged_by"] = actor
+		art.Metadata["harness_source"] = "self-reported"
+		art.Metadata["model_source"] = "self-reported"
+	}
+	if implementation {
+		if directIssue(st) && (st.HumanPlanReview != nil || IncompletePlanPair(st)) {
+			return ErrPlanApprovalRequired
+		}
+		head, branch := implementationCheckpoint(st)
+		if art.Type != contract.ArtifactImplementation || art.Verdict != "PASS" || head == "" || art.Metadata["head_sha"] != head {
+			return fmt.Errorf("successful recorded implementation checkpoint required")
+		}
+		bindings := ReviewBindings(st)
+		if bindings["plan_digest"] == "" || bindings["test_plan_digest"] == "" {
+			return ErrPlanApprovalRequired
+		}
+		for k, v := range bindings {
+			if v == "" || art.Metadata[k] != v {
+				return fmt.Errorf("implementation binding mismatch: %s", k)
+			}
+		}
+		if st.EffectiveGate != contract.GateNone {
+			if err := verifyReviewBinding(st, st.EffectiveGate); err != nil {
+				return err
+			}
+		}
+		tree, err := m.implementationTree(ctx, head)
+		if err != nil {
+			return err
+		}
+		for k, v := range bindings {
+			art.Metadata["implementation_trusted_"+k] = v
+		}
+		art.Metadata["implementation_trusted_origin"] = "coordinator"
+		art.Metadata["implementation_trusted_issue"] = fmt.Sprint(n)
+		art.Metadata["implementation_trusted_owner"] = st.Lease.Owner
+		art.Metadata["implementation_trusted_claim"] = st.Lease.ClaimID
+		art.Metadata["implementation_trusted_head"] = head
+		art.Metadata["implementation_trusted_tree"] = tree
+		art.Metadata["implementation_trusted_branch"] = branch
+		art.Metadata["implementation_trusted_revision"] = implementationRevision(st)
+	}
+	if art.IssueNumber == 0 {
+		art.IssueNumber = n
+	}
+	if art.IssueNumber != n {
+		return fmt.Errorf("artifact issue identity mismatch")
+	}
+	if art.Version == 0 {
+		art.Version = 1
+	}
+	if art.ID == "" {
+		art.ID = fmt.Sprintf("art-%d-%s", n, art.Type)
+	}
+	if art.CreatedAt.IsZero() {
+		art.CreatedAt = m.nowFn()
+	}
+	for key := range art.Metadata {
+		if strings.HasPrefix(key, "upstream_review_") {
+			delete(art.Metadata, key)
+		}
+	}
+	if art.Type == contract.ArtifactReview {
+		if IncompletePlanPair(st) && (art.Metadata["kind"] != "human" || art.Verdict == "APPROVED") {
+			return ErrPlanApprovalRequired
+		}
+		if art.Metadata["kind"] == "human" && art.Verdict == "APPROVED" && directIssue(st) && st.HumanPlanReview != nil {
+			return fmt.Errorf("human approval requires RecordHumanReview: %w", ErrPlanApprovalRequired)
+		}
+		if err := m.checkCheckpointPlanObservation(ctx, st); err != nil {
+			return err
+		}
+		if art.Metadata == nil {
+			return fmt.Errorf("review approval metadata is required")
+		}
+		kind := art.Metadata["kind"]
+		if kind != "agent" && kind != "human" {
+			return fmt.Errorf("review kind must be agent or human")
+		}
+		actor, err := m.tracker.CurrentUser(ctx)
+		if err != nil || strings.TrimSpace(actor) == "" {
+			return fmt.Errorf("cannot authenticate review actor: %w", err)
+		}
+		art.Metadata["actor"] = actor
+		art.Metadata["review_source"] = "contributor"
+		if !advisory {
+			permission := "approve-task"
+			if kind == "human" {
+				permission = "review-human"
+			}
+			if err := m.tracker.Authorize(ctx, permission); err != nil {
+				return err
+			}
+			cfg, cfgErr := harness.LoadConfigAtContext(ctx, m.repoRoot, st.BaseSHA)
+			if cfgErr != nil {
+				return fmt.Errorf("load approved reviewer policy: %w", cfgErr)
+			}
+			if !matchesCollaboratorAllowlist(actor, cfg.Security.ReviewerCollaborators) {
+				return fmt.Errorf("actor %q is not in security.reviewer_collaborators", actor)
+			}
+			if kind == "agent" {
+				if err := checkAgentReviewer(cfg.Security, st, art.Metadata); err != nil {
+					return err
+				}
+			} else if err := checkHumanReviewer(cfg.Security, st, actor); err != nil {
+				return err
+			}
+			art.Metadata["review_source"] = "authenticated-" + kind
+		}
+		if !reviewBodyMatchesVerdict(art.Body, art.Verdict) {
+			return fmt.Errorf("review body must contain one exact first-line verdict matching its verdict field")
+		}
+		var plan, test *contract.Artifact
+		for i := range st.Artifacts {
+			switch st.Artifacts[i].Type {
+			case contract.ArtifactDesign:
+				plan = &st.Artifacts[i]
+			case contract.ArtifactTestPlan:
+				test = &st.Artifacts[i]
+			}
+		}
+		if plan == nil || test == nil {
+			return fmt.Errorf("review requires current design and test-plan artifacts")
+		}
+		st.ApprovalTransition = nil
+		st.CarryReason = ""
+		bindings := ReviewBindings(st)
+		if kind == "agent" && !advisory {
+			for key, expected := range bindings {
+				if expected == "" || art.Metadata[key] != expected {
+					return fmt.Errorf("%w: reviewed inputs changed (%s)", ErrPlanApprovalRequired, key)
+				}
+			}
+		}
+		for key, value := range bindings {
+			art.Metadata[key] = value
+		}
+	}
+	if art.Metadata == nil {
+		art.Metadata = make(map[string]string)
+	}
+	recordRoleRun(st, &art)
+	digest := hash(art.Body)
+	art.Metadata["content_sha256"] = digest
+	if err := contract.ValidateArtifact(&art); err != nil {
+		return err
+	}
+	if (art.Type == contract.ArtifactDesign || art.Type == contract.ArtifactTestPlan) &&
+		st.PRRevision != nil && st.PRRevision.Intent == "rebase" {
+		// Fresh planning supersedes rebase evidence before its provenance is recorded.
+		invalidatePRRevisionEvidence(st)
+		st.PRRevision.Intent = "work"
+		st.CarryReason = "new development requires plan review"
+	}
+	if harnessName := strings.TrimSpace(art.Metadata["harness"]); harnessName != "" {
+		role := strings.TrimSpace(art.Metadata["role"])
+		if role == "" {
+			switch art.Type {
+			case contract.ArtifactDesign, contract.ArtifactTestPlan:
+				role = "planner"
+			case contract.ArtifactReview:
+				role = "reviewer"
+			case contract.ArtifactImplementation:
+				role = "developer"
+			case contract.ArtifactValidation:
+				role = "tester"
+			}
+		}
+		agentName := strings.TrimSpace(art.Metadata["agent"])
+		if agentName == "" {
+			agentName = harnessName
+		}
+		RecordRoleAttestation(st, contract.RoleAttestation{
+			ProductionMode: art.Metadata["production_mode"],
+			StagedBy:       art.Metadata["staged_by"],
+			HarnessSource:  art.Metadata["harness_source"],
+			ModelSource:    art.Metadata["model_source"],
+			ExecutionMode:  art.Metadata["execution_mode"],
+			Authentication: art.Metadata["authentication"],
+			Role:           role,
+			Agent:          agentName,
+			Harness:        harnessName,
+			HarnessVersion: art.Metadata["harness_version"],
+			Model:          art.Metadata["model"],
+			Effort:         art.Metadata["effort"],
+			Sandbox:        art.Metadata["sandbox"],
+			ArtifactType:   string(art.Type),
+			ArtifactDigest: digest,
+		})
+	}
+	if art.Type == contract.ArtifactDesign || art.Type == contract.ArtifactTestPlan {
+		st.CompletePlan = nil
+		var kept []contract.Artifact
+		for _, a := range st.Artifacts {
+			if a.Type != contract.ArtifactReview {
+				kept = append(kept, a)
+			}
+		}
+		st.Artifacts = kept
+	}
+	if art.Type == contract.ArtifactImplementation {
+		st.RepairRetryReservation = nil
+	}
+	if art.Type == contract.ArtifactDesign || art.Type == contract.ArtifactTestPlan {
+		st.PlanRetryReservation = nil
+	}
+	if art.Type == contract.ArtifactValidation {
+		return m.insertValidationArtifact(st, n, art, trusted)
+	}
+	for i, a := range st.Artifacts {
+		if a.Type == art.Type {
+			art.Version = a.Version + 1
+			clearAttemptDiagnostic(st, art.Type)
+			st.Artifacts[i] = art
+			recordPlanReviewTransition(st, art, advisory)
+			return nil
+		}
+	}
+	clearAttemptDiagnostic(st, art.Type)
+	st.Artifacts = append(st.Artifacts, art)
+	recordPlanReviewTransition(st, art, advisory)
+	return nil
 }
 
 // insertValidationArtifact changes only the pending state; its caller owns the
@@ -2515,71 +2524,10 @@ func (m *Manager) RecordCheckpoint(ctx context.Context, n int, owner, branch, he
 	if err = m.checkStateClaim(ctx, n, owner, st); err != nil {
 		return nil, err
 	}
-	if _, candidate, present, bindingErr := CheckpointPlanHeads(st); present && (bindingErr != nil || st.HeadSHA != candidate) {
-		return nil, fmt.Errorf("%w: explicit checkpoint reconciliation required", ErrPlanApprovalRequired)
-	}
-	if st.PRRevision != nil {
-		return nil, fmt.Errorf("issue #%d has a pending PR revision; issue checkpoint publication is blocked", n)
-	}
-	if st.ForkRepo != "" && branch != fmt.Sprintf("swarm/issue-%d-%s", n, st.Lease.ClaimID) {
-		return nil, fmt.Errorf("fork checkpoint branch %q does not match active claim %q", branch, st.Lease.ClaimID)
-	}
-	if st.Branch != "" && st.Branch != branch {
-		if err := m.denyResume(n); err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("checkpoint branch differs from approved branch")
-	}
-	if st.ProjectionCommentID == 0 {
-		if existingID := m.findProjectionCommentID(ctx, n); existingID > 0 {
-			st.ProjectionCommentID = existingID
-		}
-	}
-	// A lifecycle receipt cannot survive a first checkpoint outside its approved
-	// base. Preserve legacy recording behavior when no private marker exists.
-	if st.resumeMarker != nil {
-		ancestor, ancestryErr := workspace.BaseIsAncestor(ctx, m.repoRoot, st.BaseSHA, head)
-		if ancestryErr != nil || !ancestor {
-			if err := m.denyResume(n); err != nil {
-				return nil, err
-			}
-			return nil, fmt.Errorf("checkpoint does not descend from approved activation base")
-		}
-	}
-	if err := m.checkGapPublication(ctx, st, head); err != nil {
+	predecessor, pending := st.HeadSHA, st.DroppedCheckpoint
+	if err := m.prepareRecordedCheckpoint(ctx, st, n, branch, head); err != nil {
 		return nil, err
 	}
-	predecessor := st.HeadSHA
-	if predecessor != "" && predecessor != head {
-		ancestor, e := workspace.BaseIsAncestor(ctx, m.repoRoot, predecessor, head)
-		if e != nil || !ancestor {
-			if err := m.denyResume(n); err != nil {
-				return nil, err
-			}
-			return nil, fmt.Errorf("checkpoint rewrite requires explicit reconciliation: swarm issue reconcile %d --checkpoint --expected-head %s --candidate-head %s --dry-run", n, predecessor, head)
-		}
-	}
-	pending := st.DroppedCheckpoint
-	if pending != nil {
-		if pending.Branch != branch || st.ForkRepo != "" || st.PRNumber != 0 {
-			return nil, fmt.Errorf("checkpoint differs from pending recovery identity")
-		}
-		for _, pair := range [][2]string{{pending.HeadSHA, st.BaseSHA}, {st.BaseSHA, head}} {
-			contained, ancestryErr := workspace.BaseIsAncestor(ctx, m.repoRoot, pair[0], pair[1])
-			if ancestryErr != nil || !contained {
-				return nil, fmt.Errorf("checkpoint recovery ancestry could not be verified")
-			}
-		}
-	}
-	preserveReview := preserveUpstreamReviewCheckpoint(st, false)
-	st.Branch = branch
-	st.ResumeCheckpointBranch = ""
-	preserveCheckpointHeads(st, st.HeadSHA, st.SubmittedHeadSHA, head)
-	st.HeadSHA = head
-	st.DroppedCheckpoint = nil
-	// The fresh attempt now has its own checkpoint; discard history stays.
-	st.FreshStart = nil
-	preserveReview(st)
 	if _, ok := m.store.(coordination.PublishingStore); ok {
 		if err := m.BeginPublicationAttempt(ctx, n, owner); err != nil {
 			return nil, err
@@ -2632,6 +2580,80 @@ func (m *Manager) RecordCheckpoint(ctx context.Context, n int, owner, branch, he
 	}
 	return m.save(ctx, n, rev, st)
 }
+
+// prepareRecordedCheckpoint applies ordinary checkpoint publication policy to pending state.
+func (m *Manager) prepareRecordedCheckpoint(ctx context.Context, st *IssueState, n int, branch, head string) error {
+	if branch == "" || head == "" || !strings.HasPrefix(branch, fmt.Sprintf("swarm/issue-%d-", n)) {
+		return fmt.Errorf("invalid checkpoint branch")
+	}
+	if _, candidate, present, bindingErr := CheckpointPlanHeads(st); present && (bindingErr != nil || st.HeadSHA != candidate) {
+		return fmt.Errorf("%w: explicit checkpoint reconciliation required", ErrPlanApprovalRequired)
+	}
+	if st.PRRevision != nil {
+		return fmt.Errorf("issue #%d has a pending PR revision; issue checkpoint publication is blocked", n)
+	}
+	if st.ForkRepo != "" && branch != fmt.Sprintf("swarm/issue-%d-%s", n, st.Lease.ClaimID) {
+		return fmt.Errorf("fork checkpoint branch %q does not match active claim %q", branch, st.Lease.ClaimID)
+	}
+	if st.Branch != "" && st.Branch != branch {
+		if err := m.denyResume(n); err != nil {
+			return err
+		}
+		return fmt.Errorf("checkpoint branch differs from approved branch")
+	}
+	if st.ProjectionCommentID == 0 {
+		if existingID := m.findProjectionCommentID(ctx, n); existingID > 0 {
+			st.ProjectionCommentID = existingID
+		}
+	}
+	// A lifecycle receipt cannot survive a first checkpoint outside its approved
+	// base. Preserve legacy recording behavior when no private marker exists.
+	if st.resumeMarker != nil {
+		ancestor, ancestryErr := workspace.BaseIsAncestor(ctx, m.repoRoot, st.BaseSHA, head)
+		if ancestryErr != nil || !ancestor {
+			if err := m.denyResume(n); err != nil {
+				return err
+			}
+			return fmt.Errorf("checkpoint does not descend from approved activation base")
+		}
+	}
+	if err := m.checkGapPublication(ctx, st, head); err != nil {
+		return err
+	}
+	predecessor := st.HeadSHA
+	if predecessor != "" && predecessor != head {
+		ancestor, e := workspace.BaseIsAncestor(ctx, m.repoRoot, predecessor, head)
+		if e != nil || !ancestor {
+			if err := m.denyResume(n); err != nil {
+				return err
+			}
+			return fmt.Errorf("checkpoint rewrite requires explicit reconciliation: swarm issue reconcile %d --checkpoint --expected-head %s --candidate-head %s --dry-run", n, predecessor, head)
+		}
+	}
+	pending := st.DroppedCheckpoint
+	if pending != nil {
+		if pending.Branch != branch || st.ForkRepo != "" || st.PRNumber != 0 {
+			return fmt.Errorf("checkpoint differs from pending recovery identity")
+		}
+		for _, pair := range [][2]string{{pending.HeadSHA, st.BaseSHA}, {st.BaseSHA, head}} {
+			contained, ancestryErr := workspace.BaseIsAncestor(ctx, m.repoRoot, pair[0], pair[1])
+			if ancestryErr != nil || !contained {
+				return fmt.Errorf("checkpoint recovery ancestry could not be verified")
+			}
+		}
+	}
+	preserveReview := preserveUpstreamReviewCheckpoint(st, false)
+	st.Branch = branch
+	st.ResumeCheckpointBranch = ""
+	preserveCheckpointHeads(st, st.HeadSHA, st.SubmittedHeadSHA, head)
+	st.HeadSHA = head
+	st.DroppedCheckpoint = nil
+	// The fresh attempt now has its own checkpoint; discard history stays.
+	st.FreshStart = nil
+	preserveReview(st)
+	return nil
+}
+
 func (m *Manager) GetCurrentState(ctx context.Context, n int) (*IssueState, error) {
 	st, _, err := m.loadReadOnly(ctx, n)
 

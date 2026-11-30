@@ -220,6 +220,15 @@ func ObservationCommand(ctx context.Context, root string, args ...string) (*exec
 			}
 		}
 	}
+	if len(args) == 4 && args[0] == "rev-parse" && args[1] == "--verify" && args[2] == "--end-of-options" {
+		oid, commit := strings.CutSuffix(args[3], "^{commit}")
+		valid = commit && observationOID(oid)
+	}
+	if len(args) == 10 && args[0] == "diff" && args[1] == "--no-ext-diff" &&
+		args[2] == "--no-textconv" && args[3] == "--no-renames" && args[4] == "--ignore-submodules=none" &&
+		args[5] == "--name-only" && args[6] == "-z" && observationOID(args[7]) && observationOID(args[8]) && args[9] == "--" {
+		valid = true
+	}
 	if len(args) == 3 && args[0] == "rev-parse" && args[1] == "--verify" && args[2] == "HEAD" {
 		valid = true
 	}

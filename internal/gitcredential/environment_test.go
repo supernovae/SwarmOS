@@ -205,13 +205,35 @@ func TestObservationCommandRejectsMutationAndCredentials(t *testing.T) {
 			t.Fatal("accepted", args)
 		}
 	}
-	cmd, err := ObservationCommand(context.Background(), t.TempDir(), "rev-parse", "--show-toplevel")
-	if err != nil {
-		t.Fatal(err)
+	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	verify := []string{"rev-parse", "--verify", "--end-of-options", base + "^{commit}"}
+	diff := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", base, head, "--"}
+	for _, args := range [][]string{
+		{"rev-parse", "--verify", "--end-of-options", "refs/heads/main^{commit}"},
+		{"rev-parse", "--verify", "--end-of-options", base[:12] + "^{commit}"},
+		append(append([]string{}, verify...), "--"),
+		append(append([]string{}, diff...), "other"),
+		{"diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", base, "HEAD", "--"},
+	} {
+		if _, err := ObservationCommand(t.Context(), t.TempDir(), args...); err == nil {
+			t.Fatal("accepted", args)
+		}
 	}
-	for _, value := range cmd.Env {
-		if strings.HasPrefix(value, "SWARM_") || strings.HasPrefix(value, "GH_TOKEN=") || strings.HasPrefix(value, "SSH_AUTH_SOCK=") {
-			t.Fatal(value)
+	for _, args := range [][]string{{"rev-parse", "--show-toplevel"}, verify, diff} {
+		cmd, err := ObservationCommand(t.Context(), t.TempDir(), args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, value := range cmd.Env {
+			if strings.HasPrefix(value, "SWARM_") || strings.HasPrefix(value, "GH_TOKEN=") || strings.HasPrefix(value, "SSH_AUTH_SOCK=") {
+				t.Fatal(value)
+			}
+		}
+		env := strings.Join(cmd.Env, "\n")
+		for _, required := range []string{"GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=\n"} {
+			if !strings.Contains(env, required) {
+				t.Fatalf("missing observation restriction %s", required)
+			}
 		}
 	}
 }

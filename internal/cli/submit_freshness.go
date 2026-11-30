@@ -140,9 +140,15 @@ func (f submissionFreshness) advisory() string {
 func (f submissionFreshness) conflictPaths() string {
 	var b strings.Builder
 	for _, p := range f.ConflictedPaths {
-		fmt.Fprintf(&b, "- %s\n", strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "`", "&#96;", "*", "&#42;", "_", "&#95;", "[", "&#91;", "]", "&#93;", "\\", "&#92;").Replace(strconv.QuoteToASCII(p)))
+		fmt.Fprintf(&b, "- %s\n", quoteMarkdownPath(p))
 	}
 	return b.String()
+}
+
+var markdownPathEscapes = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "`", "&#96;", "*", "&#42;", "_", "&#95;", "[", "&#91;", "]", "&#93;", "\\", "&#92;")
+
+func quoteMarkdownPath(path string) string {
+	return markdownPathEscapes.Replace(strconv.QuoteToASCII(path))
 }
 
 func submissionRecoveryCommand(pr int, opts *RootOptions) string {

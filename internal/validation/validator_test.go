@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/supernovae/swarmos/internal/contract"
@@ -1589,4 +1590,332 @@ func TestRequiredCheckInfrastructureCause(t *testing.T) {
 			t.Fatalf("missing native cause in output %q or tail %q", got.Output, got.OutputTail)
 		}
 	})
+}
+
+const npmCIRecipe = "npm ci --prefer-offline --no-audit --no-fund && npm run lint"
+
+func TestRequiredChecksNpmCIExclusive(t *testing.T) {
+	native := contract.ExecutionConfig{Mode: contract.ExecutionIsolated, Backend: contract.BackendNative}
+	oci := contract.ExecutionConfig{Mode: contract.ExecutionIsolated, Backend: contract.BackendOCI}
+	local := contract.ExecutionConfig{Mode: contract.ExecutionTrustedLocal}
+	for _, tc := range []struct {
+		name      string
+		execution contract.ExecutionConfig
+		ci        bool
+		groups    [][]string
+	}{
+		{"writer-first", local, false, [][]string{{npmCIRecipe}, {"reader"}}},
+		{"reader-first", native, true, [][]string{{"reader"}, {npmCIRecipe}}},
+		{"two-writers", native, true, [][]string{{npmCIRecipe}, {"npm ci && npm run build"}}},
+		{"readers-overlap", local, false, [][]string{{"reader-a", "reader-b"}, {npmCIRecipe}, {"reader-c", "reader-d"}}},
+		{"private-native", native, false, [][]string{{npmCIRecipe, "npm ci && npm run build"}}},
+		{"private-oci", oci, false, [][]string{{npmCIRecipe, "npm ci && npm run build"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var jobs []requiredCheckJob
+				for _, group := range tc.groups {
+					for _, command := range group {
+						jobs = append(jobs, requiredCheckJob{command, command, time.Minute})
+					}
+				}
+				entered := make(chan string, len(jobs))
+				releases := make(chan struct{})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var active atomic.Int32
+				var writer atomic.Bool
+				var contention atomic.Bool
+				r := &checkRunner{execution: tc.execution, runnerIsolated: tc.ci, runCommand: func(ctx context.Context, command string, _ time.Duration, _, _ io.Writer) error {
+					// Keep the entire invocation occupied until its simulated reader exits.
+					active.Add(1)
+					defer active.Add(-1)
+					if (tc.ci || tc.execution.Mode == local.Mode) && strings.HasPrefix(command, "npm ci ") {
+						writer.Store(true)
+						defer writer.Store(false)
+					}
+					if writer.Load() && active.Load() > 1 {
+						contention.Store(true)
+					}
+					entered <- command
+					select {
+					case <-releases:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}}
+				var outcomes []CheckRunOutcome
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					r.runRequiredChecks(ctx, jobs, 2, nil, func(o CheckRunOutcome, _ error) {
+						outcomes = append(outcomes, o)
+					})
+				}()
+				for _, group := range tc.groups {
+					synctest.Wait()
+					if contention.Load() {
+						t.Fatal("concurrent checkout occupation during npm ci recipe")
+					}
+					seen := make(map[string]bool)
+					for len(entered) > 0 {
+						seen[<-entered] = true
+					}
+					if len(seen) != len(group) || active.Load() != int32(len(group)) {
+						t.Fatalf("active commands %v, want %v", seen, group)
+					}
+					for _, command := range group {
+						if !seen[command] {
+							t.Fatalf("active commands %v, want %v", seen, group)
+						}
+					}
+					for range group {
+						releases <- struct{}{}
+					}
+				}
+				<-done
+				if len(outcomes) != len(jobs) {
+					t.Fatalf("outcomes = %+v", outcomes)
+				}
+				for i, o := range outcomes {
+					if !o.Passed || o.Command != jobs[i].command {
+						t.Fatalf("outcome %d = %+v", i, o)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestRequiredCheckNpmCISignature(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    bool
+	}{
+		{npmCIRecipe, true},
+		{" \tnpm\tci  ", true},
+		{"prepare &&npm ci; npm run lint", true},
+		{"prepare\nnpm ci|tee log", true},
+		{"(npm ci)", true},
+		{"npm " + "\\\n" + "ci", true},
+		{"npm run lint", false},
+		{"npm citrus", false},
+		{"not-npm ci", false},
+		{"npm-ci", false},
+		{"echo npm ci", false},
+		{"printf 'example; npm ci && npm run lint'", false},
+		{`printf "example; npm ci"`, false},
+		{`echo escaped\; npm ci`, false},
+		{"# example; npm ci", false},
+	} {
+		if got := isNpmCICommand(tc.command); got != tc.want {
+			t.Errorf("isNpmCICommand(%q) = %t, want %t", tc.command, got, tc.want)
+		}
+	}
+}
+
+func TestRequiredChecksNpmCISeparateRunners(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered := make(chan struct{}, 2)
+		release := make(chan struct{})
+		defer close(release)
+		// Each runner has enough jobs to activate its exclusive dispatch path.
+		jobs := []requiredCheckJob{{"install", npmCIRecipe, time.Minute}, {"reader", "true", time.Minute}}
+		for range 2 {
+			r := &checkRunner{runCommand: func(_ context.Context, command string, _ time.Duration, _, _ io.Writer) error {
+				if command == npmCIRecipe {
+					entered <- struct{}{}
+					<-release
+				}
+				return nil
+			}}
+			go r.runRequiredChecks(t.Context(), jobs, 2, nil, func(CheckRunOutcome, error) {})
+		}
+		synctest.Wait()
+		if len(entered) != 2 {
+			t.Fatalf("running installers = %d, want 2", len(entered))
+		}
+	})
+}
+
+func TestRequiredChecksNpmCICancellation(t *testing.T) {
+	for _, first := range []string{"reader", "install"} {
+		t.Run(first+"-active", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				jobs := []requiredCheckJob{{"reader", "echo unexpected-shell-start", time.Minute}, {"install", npmCIRecipe, time.Minute}}
+				if first == "install" {
+					jobs[0], jobs[1] = jobs[1], jobs[0]
+				}
+				entered, cleanup := make(chan struct{}), make(chan struct{})
+				defer close(cleanup)
+				r := &checkRunner{}
+				r.runCommand = func(ctx context.Context, command string, _ time.Duration, out, errOut io.Writer) error {
+					if command == jobs[0].command {
+						close(entered)
+						<-ctx.Done()
+						<-cleanup
+						return nil // A late success must still be reported as canceled.
+					}
+					return r.runOnHost(ctx, command, out, errOut)
+				}
+				var events []progress.Event
+				var outcomes []CheckRunOutcome
+				var errs []error
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					r.runRequiredChecks(ctx, jobs, 2, func(e progress.Event) { events = append(events, e) }, func(o CheckRunOutcome, err error) {
+						outcomes = append(outcomes, o)
+						errs = append(errs, err)
+					})
+				}()
+				<-entered
+				cancel()
+				synctest.Wait()
+				select {
+				case <-done:
+					t.Fatal("returned before active command cleanup")
+				default:
+				}
+				cleanup <- struct{}{}
+				<-done
+				if len(outcomes) != 2 || len(events) != 4 {
+					t.Fatalf("outcomes = %+v, events = %+v", outcomes, events)
+				}
+				for i, job := range jobs {
+					o := outcomes[i]
+					if o.Name != job.name || o.Passed || o.Output != "" || !errors.Is(errs[i], context.Canceled) {
+						t.Fatalf("outcome = %+v, error = %v", o, errs[i])
+					}
+					start, end := events[2*i], events[2*i+1]
+					if start.Check != job.name || start.Status != "started" || end.Check != job.name || end.Status != "FAIL" {
+						t.Fatalf("events = %+v", events)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestRequiredChecksNpmCICIMode(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux CI host fixture")
+	}
+	for _, tool := range []string{"npm", "node"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("offline fixture requires %s: %v", tool, err)
+		}
+	}
+	repo := setupGitRepoForValidation(t)
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, path), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func(message string) string {
+		t.Helper()
+		for _, args := range [][]string{{"add", "."}, {"commit", "-qm", message}} {
+			if out, err := gitfixture.Command(t, repo, args...).CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v (%s)", args, err, out)
+			}
+		}
+		return gitRevision(t, repo, "HEAD")
+	}
+	const policyPath = ".swarm/validation/required-checks.yaml"
+	const reader = "sh reader.sh sibling-reader"
+	write(policyPath, fmt.Sprintf("required_checks:\n  - name: lint\n    command: %q\n    timeout: 1m\n  - name: reader\n    command: %q\n    timeout: 1m\nprotected_paths:\n  - .swarm/validation/**\n", npmCIRecipe, reader))
+	base := commit("trusted required checks")
+	write(policyPath, "required_checks:\n  - name: candidate-policy\n    command: exit 99\n    timeout: 1m\n")
+	write(".npmrc", "offline=true\n")
+	write("package.json", `{"name":"offline-fixture","version":"1.0.0","scripts":{"lint":"sh reader.sh candidate-lint"}}`)
+	write("package-lock.json", `{"name":"offline-fixture","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"offline-fixture","version":"1.0.0"}}}`)
+	write("reader.sh", `set -eu
+mkdir checkout-reader
+trap 'rmdir checkout-reader' EXIT
+printf '%s\n' "$1"
+exit "${2:-0}"
+`)
+	head := commit("candidate npm inputs and policy edit")
+	validate := func() (*ValidationReport, error) {
+		t.Helper()
+		return Validate(t.Context(), repo, nil, ValidateOptions{
+			BaseSHA: base, CIMode: true, RunnerIsolated: true, ReportProtectedChanges: true, requiredCheckWorkers: 2,
+		})
+	}
+	report, err := validate()
+	if err != nil || report == nil || !report.Passed || report.BaseSHA != base || report.HeadSHA != head ||
+		len(report.ProtectedChanges) != 1 || report.ProtectedChanges[0] != policyPath || len(report.CheckOutcomes) != 2 {
+		t.Fatalf("CI result = %+v, error = %v", report, err)
+	}
+	for i, want := range []struct{ name, command, output string }{
+		{"lint", npmCIRecipe, "candidate-lint\n"},
+		{"reader", reader, "sibling-reader\n"},
+	} {
+		o := report.CheckOutcomes[i]
+		if !o.Passed || o.Name != want.name || o.Command != want.command || !strings.Contains(o.Output, want.output) {
+			t.Fatalf("check %d = %+v", i, o)
+		}
+	}
+
+	write("package.json", `{"name":"offline-fixture","version":"1.0.0","scripts":{"lint":"sh reader.sh candidate-failure 7"}}`)
+	commit("candidate lint failure")
+	report, err = validate()
+	if !errors.Is(err, ErrRequiredCheckFailed) || report == nil || report.Passed || len(report.CheckOutcomes) != 2 {
+		t.Fatalf("failing CI result = %+v, error = %v", report, err)
+	}
+	failed, sibling := report.CheckOutcomes[0], report.CheckOutcomes[1]
+	if failed.Passed || failed.ExitCode != 7 || !strings.Contains(failed.Output, "candidate-failure\n") ||
+		!sibling.Passed || sibling.Output != "sibling-reader\n" {
+		t.Fatalf("failed lint = %+v, sibling = %+v", failed, sibling)
+	}
+}
+
+func TestScratchGoCachePrimerWithExclusiveNpmCI(t *testing.T) {
+	dir := t.TempDir()
+	for name, script := range map[string]string{
+		"go": `#!/bin/sh
+set -eu
+case "$1" in
+  build) printf 'build\n' >> order ;;
+  vet) test "$(cat order)" = "$(printf 'build\nnpm')"; printf 'vet\n' >> order ;;
+  *) exit 1 ;;
+esac
+`,
+		"npm": `#!/bin/sh
+set -eu
+test "$(cat order)" = build
+printf 'npm\n' >> order
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	r := &checkRunner{
+		worktree: dir, home: t.TempDir(), runnerIsolated: true,
+		buildCaches: []sandbox.BuildCache{{Ecosystem: "go", EnvKey: "GOCACHE", Dir: t.TempDir()}},
+	}
+	jobs := []requiredCheckJob{
+		{"vet", "go vet ./...", time.Minute},
+		{"install", "npm ci", time.Minute},
+		{"build", "go build ./...", time.Minute},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var names []string
+	r.runRequiredChecks(ctx, jobs, 2, nil, func(o CheckRunOutcome, err error) {
+		names = append(names, o.Name)
+		if err != nil || !o.Passed {
+			t.Errorf("check = %+v, error = %v", o, err)
+		}
+	})
+	order, err := os.ReadFile(filepath.Join(dir, "order"))
+	if err != nil || string(order) != "build\nnpm\nvet\n" || strings.Join(names, ",") != "vet,install,build" {
+		t.Fatalf("execution order = %q (%v), result order = %v", order, err, names)
+	}
 }

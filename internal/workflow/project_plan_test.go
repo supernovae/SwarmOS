@@ -1946,7 +1946,7 @@ func TestRoadmapRevisionResume(t *testing.T) {
 }
 
 func TestRoadmapRevisionBootstrapComment(t *testing.T) {
-	name := "Coordinate parallel work and learn from each run.yaml"
+	name := "coordination.yaml"
 	path := filepath.Join("..", "..", name)
 	raw, err := os.ReadFile(path)
 	if err != nil {

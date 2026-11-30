@@ -647,7 +647,7 @@ func (m *Manager) dependencyBlockReason(ctx context.Context, dependent, n int) s
 	if ctx.Err() != nil {
 		return ""
 	}
-	st, _, err := m.loadReadOnly(ctx, n)
+	st, _, err := m.readIssueState(ctx, n, true)
 	if err != nil && !errors.Is(err, coordination.ErrNotFound) {
 		var archived *coordination.ArchivedError
 		if errors.As(err, &archived) {
@@ -705,6 +705,10 @@ func (m *Manager) load(ctx context.Context, n int) (*IssueState, string, error) 
 }
 
 func (m *Manager) loadReadOnly(ctx context.Context, n int) (*IssueState, string, error) {
+	return m.readIssueState(ctx, n, false)
+}
+
+func (m *Manager) readIssueState(ctx context.Context, n int, prerequisite bool) (*IssueState, string, error) {
 	defer progress.Begin(ctx, progress.OpStateRead, time.Now())()
 	if m.configErr != nil {
 		return nil, "", m.configErr
@@ -712,7 +716,12 @@ func (m *Manager) loadReadOnly(ctx context.Context, n int) (*IssueState, string,
 	if m.store == nil {
 		return nil, "", ErrStoreUnconfigured
 	}
-	b, rev, err := m.store.Load(ctx, n)
+	load := m.store.Load
+	if local, ok := m.store.(*coordination.FileStore); ok && prerequisite {
+		// Inspect the atomically replaced ledger without creating a lock.
+		load = local.LoadCheckpointPreview
+	}
+	b, rev, err := load(ctx, n)
 	if err != nil {
 		return nil, "", err
 	}

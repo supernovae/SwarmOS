@@ -455,6 +455,14 @@ func TestCheckpointReleasedReapprovedRecovery(t *testing.T) {
 						}()
 						wantCause = lease.ErrDependenciesUnmet
 						wantErr = fmt.Sprintf("issue #%d is open", prerequisite.Number)
+						if backend == "local" {
+							ledger := filepath.Join(f.root, ".swarm", "coordination", fmt.Sprintf("issue-%d.json", prerequisite.Number))
+							for _, name := range []string{ledger, ledger + ".lock"} {
+								if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+									t.Fatalf("expected %s to be absent before refusal: %v", name, err)
+								}
+							}
+						}
 					case "stale expected":
 						invalid[5] = base
 					case "short SHA":
@@ -516,6 +524,11 @@ func TestCheckpointReleasedReapprovedRecovery(t *testing.T) {
 						}
 						if !strings.Contains(err.Error(), wantErr) {
 							t.Fatalf("dry-run=%t refused for the wrong reason: %v", dry, err)
+						}
+						if dry && scenario == "unmet dependency" {
+							if diff := snapshotDiff(before, checkpointSnapshot(t, f.root)); diff != "" {
+								t.Fatalf("dependency preview wrote repository bytes or metadata: %s", diff)
+							}
 						}
 					}
 					// Actual mode may create its machine claim lock; those bytes are covered

@@ -3618,11 +3618,46 @@ func TestVerifyDependenciesLocal(t *testing.T) {
 			t.Fatalf("want %q, got %v", want, err)
 		}
 	}
+	ledger := filepath.Join(m.repoRoot, ".swarm", "coordination", fmt.Sprintf("issue-%d.json", parent.Number))
+	requireAbsent := func(t *testing.T, path string) {
+		t.Helper()
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s to be absent: %v", path, err)
+		}
+	}
+	requireAbsent(t, ledger)
+	requireAbsent(t, ledger+".lock")
 	verify("is open")
+	requireAbsent(t, ledger)
+	requireAbsent(t, ledger+".lock")
 	if err := local.CloseIssueCompleted(ctx, parent.Number); err != nil {
 		t.Fatal(err)
 	}
 	verify("")
+	requireAbsent(t, ledger)
+	requireAbsent(t, ledger+".lock")
+
+	t.Run("malformed ledger with completed closure", func(t *testing.T) {
+		const malformed = "{"
+		if err := os.WriteFile(ledger, []byte(malformed), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Remove(ledger); err != nil {
+				t.Error(err)
+			}
+		})
+		err := m.VerifyDependencies(ctx, wu)
+		want := fmt.Sprintf("issue #%d has unavailable ledger evidence", parent.Number)
+		if !errors.Is(err, ErrDependenciesUnmet) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("want %q wrapped in dependency refusal, got %v", want, err)
+		}
+		got, err := os.ReadFile(ledger)
+		if err != nil || string(got) != malformed {
+			t.Fatalf("malformed ledger changed: %q, %v", got, err)
+		}
+		requireAbsent(t, ledger+".lock")
+	})
 
 	// Seed tracker history directly when the local tracker has no command for it.
 	editHistory := func(change func(*tracker.Issue, map[int]*tracker.PullRequest)) {

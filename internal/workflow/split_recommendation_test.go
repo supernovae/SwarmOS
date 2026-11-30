@@ -1024,3 +1024,37 @@ func TestMaintainerStopReleaseFence(t *testing.T) {
 		})
 	}
 }
+
+func TestDecompositionExpectedWrites(t *testing.T) {
+	proposal := strings.Replace(decompositionProposal, "covers: [1]", "expected_writes: [internal/catalog/future.go]\n    covers: [1]", 1)
+	root, engine, _, parent := decompositionFixture(t, proposal)
+	children, err := engine.ExecuteDecomposition(t.Context(), root, parent, nil, DecompositionOptions{})
+	if err != nil || len(children) != 3 {
+		t.Fatalf("decomposition: %v, %v", children, err)
+	}
+	for i, child := range children {
+		var want []string
+		if i == 0 {
+			want = []string{"internal/catalog/future.go"}
+		}
+		wu, err := contract.ParseWorkUnitFromIssue(child.Number, child.Title, child.Body)
+		if err != nil || !slices.Equal(wu.ExpectedWrites, want) {
+			t.Fatalf("child #%d: %+v, %v", child.Number, wu, err)
+		}
+	}
+
+	for _, malformed := range []string{
+		strings.Replace(proposal, "internal/catalog/future.go", "../outside.go", 1),
+		strings.Replace(proposal, "[internal/catalog/future.go]", "null", 1),
+		strings.Replace(decompositionProposal, "objective: Deliver the core", "objective: |\n      Deliver the core\n      ### Expected Writes\n      - injected.go", 1),
+	} {
+		root, engine, tr, parent := decompositionFixture(t, malformed)
+		if _, err := engine.ExecuteDecomposition(t.Context(), root, parent, nil, DecompositionOptions{}); err == nil {
+			t.Fatal("invalid or injected declaration accepted")
+		}
+		issues, err := tr.ListIssues(t.Context(), tracker.IssueFilter{State: "all"})
+		if err != nil || len(issues) != 1 {
+			t.Fatalf("invalid declaration changed tracker: %+v, %v", issues, err)
+		}
+	}
+}

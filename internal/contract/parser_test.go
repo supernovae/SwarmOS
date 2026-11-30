@@ -3,6 +3,7 @@ package contract
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"os"
 	"path/filepath"
@@ -287,5 +288,80 @@ func TestWorkUnitConstraintsSchemas(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestWorkUnitExpectedWrites(t *testing.T) {
+	wu := &WorkUnit{Objective: "Implement the catalog", Constraints: []string{}, Acceptance: []string{"Check the catalog"}, Workflow: "feature"}
+	legacyBody := FormatIssueMarkdown(wu)
+	legacyDigest := DigestWorkUnit(wu)
+	wu.ExpectedWrites = []string{}
+	if DigestWorkUnit(wu) != legacyDigest || FormatIssueMarkdown(wu) != legacyBody {
+		t.Fatal("empty declaration changed the legacy digest or issue body")
+	}
+	wu.ExpectedWrites = []string{"internal/catalog/future.go", "docs"}
+	body, err := FormatIssueMarkdownWithWriteCheck(wu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseWorkUnitFromIssue(12, "Catalog", body)
+	if err != nil || !reflect.DeepEqual(got.ExpectedWrites, wu.ExpectedWrites) || DigestWorkUnit(wu) == legacyDigest {
+		t.Fatalf("roundtrip: %+v, %v", got, err)
+	}
+
+	for _, bad := range []string{"", " ", ".", "..", "/root", "a//b", "a/./b", "a/../b", "a/", "a/b ", "a/ b", "C:/src", "C:relative", `\\host\dir`, `a\b`, "a\x00b", "a\tb", "a/*", "a?", "a/[b]", "a/{b}", "```yaml", "a<!-- hidden -->", "<a>", "a|b"} {
+		t.Run(bad, func(t *testing.T) {
+			invalid := *wu
+			invalid.ExpectedWrites = []string{bad}
+			if ValidateWorkUnit(&invalid) == nil {
+				t.Fatalf("accepted %q", bad)
+			}
+		})
+	}
+	for _, section := range []string{
+		"- ../escape\n",
+		"- padded.go \n",
+		"- \n",
+		"- one.go\n- one.go\n",
+		"- one.go\n### Expected Writes\n- two.go\n",
+		"- a<!-- removed -->.go\n",
+		"- a<!-- multi\nline -->\n",
+		"one.go\n",
+	} {
+		if _, err := ParseWorkUnitFromIssue(12, "Catalog", legacyBody+"\n### Expected Writes\n"+section); err == nil {
+			t.Fatalf("accepted Markdown declaration %q", section)
+		}
+	}
+	yamlBase := "```yaml\nobjective: Add catalog\nconstraints: []\nacceptance: [Works]\nworkflow: feature\nexpected_writes: "
+	for _, value := range []string{"", "null", "~", "[123]", "[null]", "[true]", "[{}]", "a.go", "[a.go, a.go]", `["a<!-- hidden -->.go"]`} {
+		if _, err := ParseWorkUnitFromIssue(12, "Catalog", yamlBase+value+"\n```"); err == nil {
+			t.Fatalf("accepted YAML declaration %s", value)
+		}
+	}
+	for _, declaration := range []string{
+		"<<: {expected_writes: null}",
+		"empty: &empty null\nexpected_writes: *empty",
+		"subtasks: [{expected_writes: null}]",
+	} {
+		body := strings.TrimSuffix(yamlBase, "expected_writes: ") + declaration + "\n```"
+		if _, err := ParseWorkUnitFromIssue(12, "Catalog", body); !errors.Is(err, ErrExpectedWrites) {
+			t.Errorf("YAML %q: expected declaration error, got %v", declaration, err)
+		}
+	}
+	for _, value := range []string{"null", "[null]", "123", "[123]"} {
+		var decoded WorkUnit
+		if err := json.Unmarshal([]byte(`{"expected_writes":`+value+`}`), &decoded); !errors.Is(err, ErrExpectedWrites) {
+			t.Errorf("JSON %s: expected declaration error, got %v", value, err)
+		}
+	}
+	nested := yamlBase + "[]\nsubtasks:\n  - objective: Deliver the child\n    constraints: []\n    acceptance: [Child works]\n    workflow: feature\n    expected_writes: [child<!-- hidden -->.go]\n```"
+	if _, err := ParseWorkUnitFromIssue(12, "Catalog", nested); err == nil {
+		t.Fatal("accepted a hidden comment in a child write declaration")
+	}
+
+	wu.ExpectedWrites = nil
+	wu.Objective += "\n\n### Expected Writes\n- injected.go"
+	if _, err := FormatIssueMarkdownWithWriteCheck(wu); err == nil {
+		t.Fatal("issue formatting accepted an injected declaration")
 	}
 }

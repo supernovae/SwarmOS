@@ -2,6 +2,7 @@ package contract
 
 import (
 	"html"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -267,5 +268,30 @@ func TestConvertWorkUnitIssueInvalid(t *testing.T) {
 		if _, _, err := ConvertWorkUnitIssue(1, "title", "raw report", wu); err == nil {
 			t.Fatalf("accepted %+v", wu)
 		}
+	}
+}
+
+func TestEditWorkUnitIssueExpectedWrites(t *testing.T) {
+	for name, body := range map[string]string{
+		"Markdown": FormatIssueMarkdown(&WorkUnit{Objective: "Old objective", Constraints: []string{}, Acceptance: []string{"Works"}, Workflow: "feature", ExpectedWrites: []string{"initial.go"}}) + "\n### Notes\n\nKeep this verbatim.\n",
+		"YAML":     "```yaml\nobjective: Old objective\nconstraints: []\nacceptance: [Works]\nworkflow: feature\nexpected_writes: [initial.go]\n```\n\n### Notes\n\nKeep this verbatim.\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			want := []string{"internal/catalog/future.go", "docs"}
+			for _, edit := range []WorkUnitEdit{{ExpectedWrites: &want}, {Objective: editString("New objective")}, {ExpectedWrites: &[]string{}}} {
+				title, edited, err := EditWorkUnitIssue(12, "Catalog", body, edit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := ParseWorkUnitFromIssue(12, title, edited)
+				if edit.ExpectedWrites != nil {
+					want = *edit.ExpectedWrites
+				}
+				if err != nil || !slices.Equal(got.ExpectedWrites, want) || !strings.HasSuffix(edited, "### Notes\n\nKeep this verbatim.\n") {
+					t.Fatalf("edited issue: %+v, %v\n%s", got, err, edited)
+				}
+				body = edited
+			}
+		})
 	}
 }

@@ -70,14 +70,14 @@ type pulledWorkUnit struct {
 	Overlap       *overlapSelection
 }
 
-// overlapSelection explains how in-flight touchpoint overlap ordered a --next
+// overlapSelection explains how in-flight write overlap ordered a --next
 // selection. It is advisory: it reorders candidates but never refuses one.
 type overlapSelection struct {
 	workflow.TouchpointOverlap
-	// Complete is false when some in-flight work could not be read, so the
+	// Complete is false when comparison coverage is incomplete, so the
 	// score may undercount overlap.
 	Complete bool `json:"complete"`
-	// InFlight is the number of active claims whose touchpoints were compared.
+	// InFlight is the number of active claims considered for comparison.
 	InFlight int `json:"in_flight"`
 	// Deferred lists candidates the ready order placed earlier that were
 	// moved behind this one because they overlap more in-flight work.
@@ -170,7 +170,7 @@ func pullNextReadyIssueResolved(ctx context.Context, cmd *cobra.Command, rootOpt
 			if issue.IsParent() || slices.Contains(issue.Labels, "swarm:pr-open") {
 				continue
 			}
-			wu, err := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
+			wu, err := contract.ParseWorkUnitFromIssueWithRoot(issue.Number, issue.Title, issue.Body, target.Path)
 			if err != nil {
 				continue
 			}
@@ -390,7 +390,7 @@ func (o *RootOptions) resolveTargets(allRepos bool) ([]registry.RepoEntry, error
 }
 
 // orderByOverlap stable-sorts candidates (already in ready order) by how many
-// in-flight claims their likely touchpoints overlap, so equal scores keep the
+// in-flight claims their declared writes overlap, so equal scores keep the
 // ready order. In-flight work is read from every open issue, ready or not,
 // with an active unexpired lease. Read failures other than cancellation degrade
 // to a warning and a partial signal. Eligibility shares the advisory snapshot;
@@ -404,6 +404,7 @@ func orderByOverlap(ctx context.Context, tr tracker.Tracker, readState func(cont
 		return nil, nil, ctx.Err()
 	}
 	if listErr != nil {
+		open = nil
 		complete = false
 		fmt.Fprintf(stderr, "warning: cannot list open issues for overlap scheduling; using ready order: %v\n", listErr)
 	}
@@ -423,33 +424,41 @@ func orderByOverlap(ctx context.Context, tr tracker.Tracker, readState func(cont
 		}
 		var wu *contract.WorkUnit
 		if err == nil {
-			wu, err = contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body)
+			inFlight[issue.Number] = nil
+			wu, err = contract.ParseWorkUnitFromIssueWithRoot(issue.Number, issue.Title, issue.Body, repoRoot)
+		} else {
+			complete = false
 		}
 		if err != nil {
 			failed++
 			firstErr = cmp.Or(firstErr, fmt.Errorf("#%d: %w", issue.Number, err))
 			continue
 		}
-		inFlight[issue.Number] = workflow.WorkUnitTouchpoints(repoRoot, wu)
+		if contract.DigestWorkUnit(wu) == state.TaskDigest {
+			inFlight[issue.Number] = wu.ExpectedWrites
+		}
 	}
 	if failed > 0 {
-		complete = false
 		fmt.Fprintf(stderr, "warning: overlap scheduling signal is partial; %d in-flight issue(s) unreadable: %v\n", failed, firstErr)
 	}
 
 	out := append([]*tracker.Issue(nil), issues...)
 	overlaps := make(map[int]*overlapSelection, len(out))
 	for _, issue := range out {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		active := inFlight
 		if _, ok := inFlight[issue.Number]; ok {
 			active = maps.Clone(inFlight)
 			delete(active, issue.Number)
 		}
-		var tps []string
-		if wu, err := contract.ParseWorkUnitFromIssue(issue.Number, issue.Title, issue.Body); err == nil {
-			tps = workflow.WorkUnitTouchpoints(repoRoot, wu)
+		var writes []string
+		if wu, err := contract.ParseWorkUnitFromIssueWithRoot(issue.Number, issue.Title, issue.Body, repoRoot); err == nil {
+			writes = wu.ExpectedWrites
 		}
-		overlaps[issue.Number] = &overlapSelection{TouchpointOverlap: workflow.AssessTouchpointOverlap(tps, active), Complete: complete, InFlight: len(active)}
+		overlap := workflow.AssessTouchpointOverlap(writes, active)
+		overlaps[issue.Number] = &overlapSelection{TouchpointOverlap: overlap, Complete: complete && len(overlap.UnknownWith) == 0, InFlight: len(active)}
 	}
 	for i, issue := range out {
 		o := overlaps[issue.Number]
@@ -470,8 +479,10 @@ func orderByOverlap(ctx context.Context, tr tracker.Tracker, readState func(cont
 func overlapReason(o *overlapSelection) string {
 	var reason string
 	switch {
+	case o.Score == 0 && (!o.Complete || !o.WritesKnown):
+		reason = "overlap score 0; no confirmed overlaps with available write declarations"
 	case o.Score == 0:
-		reason = fmt.Sprintf("overlap score 0; no likely touchpoint overlap with %d in-flight claim(s)", o.InFlight)
+		reason = fmt.Sprintf("overlap score 0; no declared write overlap with %d in-flight claim(s)", o.InFlight)
 	default:
 		reason = fmt.Sprintf("overlap score %d; shares %s with in-flight %s; lower scores were tried first and ties keep ready order",
 			o.Score, strings.Join(o.Paths, ", "), issueRefs(o.Issues))
@@ -480,6 +491,12 @@ func overlapReason(o *overlapSelection) string {
 		reason += fmt.Sprintf("; preferred over %s, which overlap more in-flight work", issueRefs(o.Deferred))
 	} else if o.Score == 0 {
 		reason += "; ties keep ready order"
+	}
+	if !o.WritesKnown {
+		reason += "; candidate write declaration is unknown"
+	}
+	if len(o.UnknownWith) > 0 {
+		reason += "; unknown write overlap with " + issueRefs(o.UnknownWith)
 	}
 	if !o.Complete {
 		reason += " (partial signal)"

@@ -1385,6 +1385,13 @@ func renderWorkUnitMarkdown(wu *contract.WorkUnit, wf *contract.WorkflowSpec, ar
 	sb.WriteString("## Objective\n\n")
 	sb.WriteString(strings.TrimSpace(wu.Objective) + "\n\n")
 
+	if len(wu.ExpectedWrites) > 0 {
+		sb.WriteString("## Expected Writes\n\n")
+		for _, path := range wu.ExpectedWrites {
+			sb.WriteString("- " + path + "\n")
+		}
+		sb.WriteString("\n")
+	}
 	sb.WriteString("## Constraints\n\n")
 	for _, c := range wu.Constraints {
 		sb.WriteString("- " + c + "\n")

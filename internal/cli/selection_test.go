@@ -300,9 +300,13 @@ func TestNextSelectionFallbackEligibility(t *testing.T) {
 }
 
 // createTouching creates an approved task whose objective names touchpoint.
-func (f *cliFixture) createTouching(t *testing.T, touchpoint string) int {
+func (f *cliFixture) createTouching(t *testing.T, writes ...string) int {
 	t.Helper()
-	f.must(t, "issue", "create", "--title", "Approved task", "--objective", "Change "+touchpoint, "--constraint", "Keep policy unchanged", "--acceptance", "Produce a checked checkpoint", "--gate", "agent")
+	args := []string{"issue", "create", "--title", "Approved task", "--objective", "Consult docs/guide.md when planning the change", "--constraint", "Keep policy unchanged", "--acceptance", "Produce a checked checkpoint", "--gate", "agent"}
+	for _, path := range writes {
+		args = append(args, "--write-path", path)
+	}
+	f.must(t, args...)
 	issues, err := f.tracker.ListIssues(context.Background(), tracker.IssueFilter{State: "open"})
 	if err != nil {
 		t.Fatal(err)
@@ -333,8 +337,8 @@ func TestOverlapSelectionPrefersNonOverlapping(t *testing.T) {
 			f := newCLIFixture(t)
 			active := f.createTouching(t, "internal/lease/a.go")
 			f.claimInFlight(t, active)
-			overlapping := f.createTouching(t, "internal/lease/b.go")
-			free := f.createTouching(t, "docs/guide.md")
+			overlapping := f.createTouching(t, "internal/lease/a.go")
+			free := f.createTouching(t, "internal/lease/b.go")
 			cmd := f.command(nil)
 			var output, diagnostics bytes.Buffer
 			cmd.SetOut(&output)
@@ -401,7 +405,7 @@ func TestOverlapSelectionIsAdvisory(t *testing.T) {
 	f := newCLIFixture(t)
 	active := f.createTouching(t, "internal/lease/a.go")
 	f.claimInFlight(t, active)
-	first := f.createTouching(t, "internal/lease/b.go internal/lease/c.go")
+	first := f.createTouching(t, "internal/lease/a.go", "internal/lease")
 	second := f.createTouching(t, "internal/lease")
 	cmd := f.command(nil)
 	var output, diagnostics bytes.Buffer
@@ -418,7 +422,7 @@ func TestOverlapSelectionIsAdvisory(t *testing.T) {
 	got := result.Selection.Overlap
 	// Equal scores keep ready order, and two matched paths still count one issue.
 	if result.Selection.Issue.Number != first || got == nil || got.Score != 1 || !reflect.DeepEqual(got.Issues, []int{active}) ||
-		!reflect.DeepEqual(got.Paths, []string{"internal/lease/b.go", "internal/lease/c.go"}) || len(got.Deferred) != 0 {
+		!reflect.DeepEqual(got.Paths, []string{"internal/lease", "internal/lease/a.go"}) || len(got.Deferred) != 0 {
 		t.Fatalf("selection %d: %+v", result.Selection.Issue.Number, got)
 	}
 	if !strings.Contains(diagnostics.String(), "overlap score 1") || !strings.Contains(diagnostics.String(), "ties keep ready order") {
@@ -446,9 +450,9 @@ func TestOverlapSelectionSnapshot(t *testing.T) {
 	ctx := context.Background()
 	active := f.createTouching(t, "internal/lease/a.go")
 	f.claimInFlight(t, active)
-	overlapping := f.createTouching(t, "internal/lease/b.go")
-	free := f.createTouching(t, "docs/guide.md")
-	unknown := f.createTouching(t, "nothing in particular")
+	overlapping := f.createTouching(t, "internal/lease/a.go")
+	free := f.createTouching(t, "internal/lease/b.go")
+	unknown := f.createTouching(t)
 	candidates := func() []*tracker.Issue {
 		var out []*tracker.Issue
 		for _, n := range []int{overlapping, free, unknown} {
@@ -482,7 +486,7 @@ func TestOverlapSelectionSnapshot(t *testing.T) {
 				t.Fatalf("got %v, %v", issueNumbers(got), err)
 			}
 			for _, n := range tc.want {
-				if o := overlaps[n]; o == nil || o.Complete != tc.complete || o.InFlight != tc.inFlight || o.Reason == "" {
+				if o := overlaps[n]; o == nil || o.Complete != (tc.complete && (n != unknown || tc.inFlight == 0)) || o.InFlight != tc.inFlight || o.Reason == "" {
 					t.Fatalf("#%d overlap: %+v", n, o)
 				}
 			}
@@ -490,6 +494,35 @@ func TestOverlapSelectionSnapshot(t *testing.T) {
 				t.Fatalf("diagnostics: %s", &diagnostics)
 			}
 		})
+	}
+
+	stale := f.createTouching(t, "docs/future.md")
+	f.claimInFlight(t, stale)
+	staleIssue, err := f.tracker.GetIssue(ctx, stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(staleIssue.Body, "docs/future.md", "internal/lease/a.go", 1)
+	if _, err := f.tracker.UpdateIssueBody(ctx, stale, changed); err != nil {
+		t.Fatal(err)
+	}
+	var staleDiagnostics bytes.Buffer
+	_, staleOverlaps, err := orderByOverlap(ctx, f.tracker, f.manager.GetCurrentState, f.root, append(candidates(), staleIssue), expires.Add(-time.Minute), &staleDiagnostics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := staleOverlaps[overlapping]; got.Score != 1 || got.Complete || !reflect.DeepEqual(got.UnknownWith, []int{stale}) || !strings.Contains(got.Reason, "unknown write overlap") {
+		t.Fatalf("mixed confirmed and stale overlap: %+v", got)
+	}
+	if got := staleOverlaps[unknown]; got.Score != 0 || !reflect.DeepEqual(got.UnknownWith, []int{active, stale}) || strings.Contains(got.Reason, "no declared write overlap") {
+		t.Fatalf("unknown candidate and peer: %+v", got)
+	}
+	if got := staleOverlaps[stale]; !got.Complete || got.InFlight != 1 || len(got.UnknownWith) != 0 {
+		t.Fatalf("self comparison: %+v", got)
+	}
+	// Exclude the stale fixture from the remaining snapshot cases.
+	if err := f.tracker.CloseIssueCompleted(ctx, stale); err != nil {
+		t.Fatal(err)
 	}
 
 	// Released claims no longer count as in-flight work.
@@ -1474,5 +1507,74 @@ func TestNextSelectionFatalErrors(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOverlapSelectionExternalWorkUnit(t *testing.T) {
+	f := newCLIFixture(t)
+	ctx := t.Context()
+	active := f.createTouching(t, "internal/lease")
+	f.claimInFlight(t, active)
+	conflict := f.createTouching(t, "internal/lease/future.go")
+	parent, err := f.tracker.CreateIssue(ctx, "Parent", "Track delivery", []string{tracker.ParentLabel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := f.state(t, active)
+	issue, err := f.tracker.GetIssue(ctx, active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wu, err := contract.ParseWorkUnitFromIssue(active, issue.Title, issue.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := yaml.Marshal(wu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const external = ".swarm/workunits/overlap.yaml"
+	path := filepath.Join(f.root, external)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.tracker.UpdateIssueBody(ctx, active, "swarm-workunit-path: "+external); err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := f.tracker.GetIssue(ctx, conflict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := st.Lease.ExpiresAt.Add(-time.Minute)
+	batch, err := f.manager.SelectionStateReader(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reader := range []func(context.Context, int) (*lease.IssueState, error){f.manager.GetCurrentState, batch} {
+		read := func(ctx context.Context, n int) (*lease.IssueState, error) {
+			if n == parent.Number {
+				t.Fatal("parent entered the claim comparison")
+			}
+			return reader(ctx, n)
+		}
+		var diagnostics bytes.Buffer
+		_, overlaps, err := orderByOverlap(ctx, f.tracker, read, f.root, []*tracker.Issue{candidate}, now, &diagnostics)
+		got := overlaps[conflict]
+		if err != nil || got == nil || got.Score != 1 || !got.Complete || !reflect.DeepEqual(got.Issues, []int{active}) {
+			t.Fatalf("external WorkUnit overlap: %+v, %v\n%s", got, err, &diagnostics)
+		}
+	}
+	var diagnostics bytes.Buffer
+	_, overlaps, err := orderByOverlap(ctx, f.tracker, func(ctx context.Context, n int) (*lease.IssueState, error) {
+		if n == active {
+			return nil, errors.New("unavailable state")
+		}
+		return f.manager.GetCurrentState(ctx, n)
+	}, f.root, []*tracker.Issue{candidate}, now, &diagnostics)
+	if err != nil || overlaps[conflict].Complete || !strings.Contains(diagnostics.String(), "unavailable state") || strings.Contains(overlaps[conflict].Reason, "no declared write overlap") {
+		t.Fatalf("state read failure: %+v, %v\n%s", overlaps[conflict], err, &diagnostics)
 	}
 }

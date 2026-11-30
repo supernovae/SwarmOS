@@ -28,6 +28,11 @@
         "minimum": 1
       }
     },
+    "expected_writes": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1}
+    },
     "required_capabilities": {
       "type": "array",
       "items": {

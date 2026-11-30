@@ -70,16 +70,23 @@ func workUnitCorrectionRequired(st *lease.IssueState) bool {
 
 // SplitChild is an untrusted planner proposal, not a WorkUnit approval.
 type SplitChild struct {
-	ID          string   `yaml:"id" json:"id"`
-	Title       string   `yaml:"title" json:"title"`
-	Objective   string   `yaml:"objective" json:"objective"`
-	Acceptance  []string `yaml:"acceptance" json:"acceptance"`
-	DependsOn   []string `yaml:"depends_on" json:"depends_on"`
-	Size        string   `yaml:"size,omitempty" json:"size,omitempty"`
-	Uncertainty string   `yaml:"uncertainty,omitempty" json:"uncertainty,omitempty"`
-	Risk        string   `yaml:"risk,omitempty" json:"risk,omitempty"`
-	Covers      []int    `yaml:"covers" json:"covers"`
+	ID             string                      `yaml:"id" json:"id"`
+	Title          string                      `yaml:"title" json:"title"`
+	Objective      string                      `yaml:"objective" json:"objective"`
+	Acceptance     []string                    `yaml:"acceptance" json:"acceptance"`
+	DependsOn      []string                    `yaml:"depends_on" json:"depends_on"`
+	Size           string                      `yaml:"size,omitempty" json:"size,omitempty"`
+	Uncertainty    string                      `yaml:"uncertainty,omitempty" json:"uncertainty,omitempty"`
+	Risk           string                      `yaml:"risk,omitempty" json:"risk,omitempty"`
+	ExpectedWrites contract.ExpectedWritePaths `yaml:"expected_writes,omitempty" json:"expected_writes,omitempty"`
+	Covers         []int                       `yaml:"covers" json:"covers"`
 }
+
+func (child *SplitChild) UnmarshalYAML(decode func(any) error) error {
+	type plainSplitChild SplitChild
+	return contract.DecodeExpectedWritesYAML(decode, (*plainSplitChild)(child))
+}
+
 type splitProposal struct {
 	Version  int              `yaml:"split_proposal_version"`
 	Children []SplitChild     `yaml:"children"`

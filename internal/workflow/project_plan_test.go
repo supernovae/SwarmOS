@@ -1983,12 +1983,14 @@ func TestRoadmapRevisionBootstrapComment(t *testing.T) {
 }
 
 func TestRoadmapRevisionGitHubProjection(t *testing.T) {
-	for _, target := range []string{"none", "existing", "sibling"} {
+	for _, target := range []string{"none", "existing", "sibling", "unlinked-sibling"} {
 		t.Run(target, func(t *testing.T) { testRoadmapRevisionGitHubProjection(t, target) })
 	}
 }
 
 func testRoadmapRevisionGitHubProjection(t *testing.T, target string) {
+	interruptSiblingLink := target == "unlinked-sibling"
+	editSibling := target == "sibling" || interruptSiblingLink
 	oldStep := "- id: old-prerequisite\n  title: Original prerequisite\n  objective: Establish the original prerequisite\n  acceptance: [Original prerequisite exists]\n"
 	before := oldStep + revisionFixtureBefore + "  depends_on: [1]\n"
 	after := oldStep + strings.Replace(revisionFixtureAfter, "depends_on: [1]", "depends_on: [2]", 1)
@@ -2097,6 +2099,12 @@ func testRoadmapRevisionGitHubProjection(t *testing.T, target string) {
 					t.Fatal(err)
 				}
 				child := req["sub_issue_id"] - 1000
+				if interruptSiblingLink && edited == 0 {
+					edit(child)
+					rec.WriteHeader(500)
+					result = map[string]string{"message": "native link interrupted"}
+					break
+				}
 				parents[child] = n
 				nativeLinks++
 				if target == "sibling" {
@@ -2111,7 +2119,7 @@ func testRoadmapRevisionGitHubProjection(t *testing.T, target string) {
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 					t.Fatal(err)
 				}
-				if target != "sibling" && attemptedLinks == 1 {
+				if !editSibling && attemptedLinks == 1 {
 					rec.WriteHeader(500)
 					result = map[string]string{"message": "projection interrupted"}
 					break
@@ -2162,7 +2170,7 @@ func testRoadmapRevisionGitHubProjection(t *testing.T, target string) {
 	}
 
 	opts.Apply, opts.ExpectPreview = true, preview.PreviewDigest
-	if target != "sibling" {
+	if !editSibling {
 		if _, err := eng.RunProjectPlan(ctx, opts); err == nil || !strings.Contains(err.Error(), "projection interrupted") {
 			t.Fatalf("expected interrupted projection: %v", err)
 		}
@@ -2173,7 +2181,11 @@ func testRoadmapRevisionGitHubProjection(t *testing.T, target string) {
 	}
 	_, err = eng.RunProjectPlan(ctx, opts)
 	if target != "none" {
-		if edited == 0 || observed == 0 || err == nil || !strings.Contains(err.Error(), fmt.Sprintf("issue #%d", edited)) {
+		if interruptSiblingLink {
+			if edited != 4 || parents[edited] != 0 || err == nil || !strings.Contains(err.Error(), "native link interrupted") {
+				t.Fatalf("expected interrupted native link for edited sibling: issue=%d parent=%d error=%v", edited, parents[edited], err)
+			}
+		} else if edited == 0 || observed == 0 || err == nil || !strings.Contains(err.Error(), fmt.Sprintf("issue #%d", edited)) {
 			t.Fatalf("expected refusal after observing edit: edited=%d reads=%d err=%v", edited, observed, err)
 		}
 		st, _, readErr := mgr.RoadmapState(ctx, edited)
@@ -2222,7 +2234,11 @@ func testRoadmapRevisionGitHubProjection(t *testing.T, target string) {
 			t.Fatal("accepted stale recovery digest")
 		}
 		_, afterRead, err := mgr.RoadmapState(ctx, 1)
-		if err != nil || afterRead != parentRev || creates != 1 || patches != 0 || nativeLinks != 1 {
+		wantLinksBeforeRecovery := 1
+		if interruptSiblingLink {
+			wantLinksBeforeRecovery = 0
+		}
+		if err != nil || afterRead != parentRev || creates != 1 || patches != 0 || nativeLinks != wantLinksBeforeRecovery {
 			t.Fatalf("refusal or preview mutated publication: parent %s -> %s, %v", parentRev, afterRead, err)
 		}
 		recovery, err = eng.RunProjectPlan(ctx, previewOpts)
@@ -2265,7 +2281,7 @@ func testRoadmapRevisionGitHubProjection(t *testing.T, target string) {
 	}
 	_, replay, err := mgr.RoadmapState(ctx, 1)
 	wantAttempts := 2
-	if target == "sibling" {
+	if editSibling {
 		wantAttempts = 1
 	}
 	if err != nil || rev != replay || creates != 1 || patches != 0 || nativeLinks != 1 || attemptedLinks != wantAttempts || removed != 1 || len(edges[childNumber]) != 3 || parents[4] != 1 {

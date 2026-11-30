@@ -442,7 +442,9 @@ func (e *Engine) reviewRoadmapRecovery(ctx context.Context, root string, plan *c
 		if err := lease.RoadmapDraftAdmission(n, child.state, child.issue, readyLabel); err != nil {
 			return nil, err
 		}
-		recovery[n] = lease.RoadmapIssueSnapshot(child.issue, child.parent)
+		// For a recorded sibling, adding the verified parent link during recovery
+		// must leave the reviewed digest usable for an identical replay.
+		recovery[n] = lease.RoadmapIssueSnapshot(child.issue, parent)
 		report.RevisionDeltas = append(report.RevisionDeltas, RoadmapDelta{Key: unit.ID, Issue: child.issue, Previous: previous, Proposed: unit})
 	}
 	if len(recovery) == 0 {
@@ -468,7 +470,7 @@ func (e *Engine) reviewRoadmapRecovery(ctx context.Context, root string, plan *c
 				return nil, err
 			}
 		}
-		recovery[n] = lease.RoadmapIssueSnapshot(child.issue, child.parent)
+		recovery[n] = lease.RoadmapIssueSnapshot(child.issue, parent)
 	}
 	return recovery, nil
 }

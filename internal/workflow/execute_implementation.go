@@ -1,11 +1,13 @@
 package workflow
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/supernovae/swarmos/internal/agent"
 	"github.com/supernovae/swarmos/internal/contract"
@@ -135,27 +137,48 @@ func (r *workRun) developerRound(round int, targets []string) (paused bool, err 
 		return false, err
 	}
 	devRun, err := r.attemptRunner(devRunner).Run(r.ctx, agent.RunRequest{CheckImport: r.checkImport("developer"), PreserveRejected: r.preserveRejected("developer"), Agent: developer, Role: "developer", Mode: r.mode, WorktreePath: r.wtPath, SystemPrompt: ".swarm/active/SYSTEM_PROMPT.md", TaskPrompt: revisionTaskPrompt(devPrompt, r.st, r.opts.PRNumber), OperatorInstructions: r.opts.instructionsFor("developer"), Dependencies: r.deps})
+	admitted := r.st
 	reservationID := r.repairReservationID
 	r.repairReservationID = ""
-	if settleErr := r.settleRetry(reservationID, devRun, err); settleErr != nil {
-		return false, settleErr
+	deferSettlement := err == nil && reservationID != "" && r.e.directRepairCompletion(r.opts) && admitted.HeadSHA != "" && admitted.Branch != ""
+	if !deferSettlement {
+		if settleErr := r.settleRetry(reservationID, devRun, err); settleErr != nil {
+			return false, settleErr
+		}
+	}
+	checkpointCtx := r.ctx
+	if deferSettlement {
+		// A deadline after import must still allow the local receipt to be saved.
+		var cancel context.CancelFunc
+		checkpointCtx, cancel = context.WithTimeout(context.WithoutCancel(r.ctx), 30*time.Second)
+		defer cancel()
+		defer func() {
+			if deferSettlement && err != nil {
+				r.retrySettlementFailed = true
+				err = repairRecoveryError(r.opts.IssueNumber, "", err)
+			}
+		}()
 	}
 	var rejection *importRejection
 	if errors.As(err, &rejection) {
 		return false, r.rejectImport(err)
 	}
-	if paused, pauseErr := r.pauseInterrupted(err, "implement", true); paused {
-		return true, pauseErr
+	if !deferSettlement {
+		if paused, pauseErr := r.pauseInterrupted(err, "implement", true); paused {
+			return true, pauseErr
+		}
 	}
 	if err != nil {
 		r.st, err = r.e.failedRun(r.ctx, r.st, r.opts, devRun, err, "developer")
 		r.res.State = r.st
 		return false, err
 	}
-	if err := r.check(); err != nil {
-		return false, err
+	if !deferSettlement {
+		if err := r.check(); err != nil {
+			return false, err
+		}
 	}
-	summary, body := SummarizeImplementationChanges(r.ctx, r.wtPath, r.opts.IssueNumber)
+	summary, body := SummarizeImplementationChanges(checkpointCtx, r.wtPath, r.opts.IssueNumber)
 	developerReport, reportWarning := implementationReport(r.wtPath)
 	blocked := blockingReason(developerReport)
 	partial := r.partialImplementationReason(developerReport)
@@ -165,13 +188,15 @@ func (r *workRun) developerRound(round int, targets []string) (paused bool, err 
 	if reportWarning != "" {
 		body += "\n" + reportWarning + "\n"
 	}
+	var savedReport string
 	if reportWarning == "" {
-		if _, err := recordGuidance(r.wtPath, "IMPLEMENTATION.md", developerReport, devRun); err != nil {
+		savedReport, err = recordGuidance(r.wtPath, "IMPLEMENTATION.md", developerReport, devRun)
+		if err != nil {
 			return false, err
 		}
 	}
 	r.progress.next("checkpoint")
-	checkpointHead, err := workspace.Checkpoint(r.ctx, r.wtPath, r.branch, workspace.CheckpointOptions{
+	checkpointHead, err := workspace.Checkpoint(checkpointCtx, r.wtPath, r.branch, workspace.CheckpointOptions{
 		WorkUnit: r.pre.WorkUnit, Purpose: checkpointPurpose, Detail: r.cfg.CommitMessageDetail(),
 	})
 	if err != nil {
@@ -188,7 +213,7 @@ func (r *workRun) developerRound(round int, targets []string) (paused bool, err 
 	failure := ""
 	unchanged := checkpointHead == roundBase
 	if !unchanged && round > 0 {
-		unchanged = sameImplementationTree(r.ctx, r.wtPath, roundBase, checkpointHead)
+		unchanged = sameImplementationTree(checkpointCtx, r.wtPath, roundBase, checkpointHead)
 	}
 	if unchanged {
 		failure = "developer produced no implementation beyond starting checkpoint " + roundBase
@@ -218,6 +243,29 @@ func (r *workRun) developerRound(round int, targets []string) (paused bool, err 
 		devMeta["implementation_outcome"] = "partial"
 	}
 	completionArtifact := contract.Artifact{Type: contract.ArtifactImplementation, Producer: developer + ":developer", Verdict: verdict, Summary: summary, Body: body, Metadata: devMeta}
+	if deferSettlement {
+		if verdict == "PASS" && reportWarning == "" && strings.TrimSpace(developerReport) != "" {
+			selector, saveErr := r.e.LeaseManager.SaveRepairCompletion(checkpointCtx, admitted, r.opts.IssueNumber, r.opts.Owner, reservationID, checkpointHead, savedReport, completionArtifact)
+			if saveErr != nil {
+				return false, fmt.Errorf("preserve repair completion before publication: %w", saveErr)
+			}
+			deferSettlement = false
+			st, recoverErr := r.e.LeaseManager.RecoverRepairCompletion(r.ctx, r.opts.IssueNumber, r.opts.Owner, selector)
+			if recoverErr != nil {
+				r.retrySettlementFailed = true
+				return false, repairRecoveryError(r.opts.IssueNumber, selector, recoverErr)
+			}
+			r.st, r.res.State, r.res.HeadSHA = st, st, checkpointHead
+			return false, nil
+		}
+		deferSettlement = false
+		if err := r.settleRetry(reservationID, devRun, nil); err != nil {
+			return false, err
+		}
+		if err := r.check(); err != nil {
+			return false, err
+		}
+	}
 	completionSaved := false
 	if verdict == "PASS" && len(predecessor) == 40 && predecessor != checkpointHead && reportWarning == "" && strings.TrimSpace(developerReport) != "" && !r.forkMode && !r.e.LeaseManager.HasWorkerGateway() && r.opts.PRNumber == 0 && r.st.PRNumber == 0 && r.st.PRRevision == nil {
 		if err := r.e.LeaseManager.SaveCheckpointCompletion(r.ctx, r.opts.IssueNumber, r.opts.Owner, predecessor, checkpointHead, completionArtifact); err != nil {
@@ -260,7 +308,11 @@ func (r *workRun) developerRound(round int, targets []string) (paused bool, err 
 		return false, fmt.Errorf("issue #%d: %w in repair round %d/%d (%s)", r.opts.IssueNumber, ErrValidationRepairNoChanges, round, r.repairLimit, failure)
 	}
 	if failure != "" {
-		return false, fmt.Errorf("issue #%d: %s; rerun with %s", r.opts.IssueNumber, failure, r.rerun)
+		rerun := fmt.Sprintf("swarm issue work %d --phase implement", r.opts.IssueNumber)
+		if r.opts.PRNumber != 0 {
+			rerun = fmt.Sprintf("swarm pr work %d --phase implement", r.opts.PRNumber)
+		}
+		return false, fmt.Errorf("issue #%d: %s; rerun with %s", r.opts.IssueNumber, failure, rerun)
 	}
 	return false, nil
 }
@@ -291,10 +343,6 @@ func (r *workRun) prepareImplementation() (bool, error) {
 	}
 	r.res.State = r.st
 	r.activePhase, r.preserveCheckpoint = "implement", true
-	r.rerun = fmt.Sprintf("swarm issue work %d --phase implement", r.opts.IssueNumber)
-	if r.opts.PRNumber != 0 {
-		r.rerun = fmt.Sprintf("swarm pr work %d --phase implement", r.opts.PRNumber)
-	}
 	// Only the approved base configuration sets the repair budget.
 	r.repairLimit = r.cfg.Lease.ValidationRepairAttempts()
 	// developerRound runs one developer checkpoint. Round 0 is the initial

@@ -240,7 +240,13 @@ func newStatusCmd(options *RootOptions) *cobra.Command {
 					selected := *options
 					selected.Repo, selected.RepoRoot = target.Repo, target.Path
 					c := stopContext{opts: &selected, resource: "issue", number: issue.Number}
-					entry.NextAction = c.statusAction(state, wu, cfg, entry.humanPlanAction, entry.Readiness, owner, token, options.now())
+					now := options.now()
+					var repairAction *NextAction
+					if issueNumber != 0 && manager.SupportsRepairCompletion() {
+						receipt, receiptErr := manager.InspectCheckpointCompletion(cmd.Context(), issue.Number)
+						repairAction = c.pendingRepairAction(state, receipt, receiptErr, owner, token, now)
+					}
+					entry.NextAction = c.statusAction(state, wu, cfg, entry.humanPlanAction, entry.Readiness, owner, token, now, repairAction)
 				}
 				entries = append(entries, entry)
 			}

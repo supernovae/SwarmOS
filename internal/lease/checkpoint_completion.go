@@ -36,6 +36,7 @@ type CheckpointCompletion struct {
 	Bindings                                                   map[string]string
 	Approval                                                   string
 	Artifact                                                   contract.Artifact
+	Repair                                                     *repairCompletionBinding `json:",omitempty"`
 	receiptID                                                  string
 }
 
@@ -129,35 +130,52 @@ func (m *Manager) SaveCheckpointCompletion(ctx context.Context, n int, owner, pr
 	if err = m.checkStateClaim(ctx, n, owner, st); err != nil {
 		return err
 	}
+	_, err = m.saveCheckpointCompletion(ctx, st, n, owner, predecessor, candidate, art, nil, "")
+	return err
+}
+
+func (m *Manager) saveCheckpointCompletion(ctx context.Context, st *IssueState, n int, owner, predecessor, candidate string, art contract.Artifact, repair *repairCompletionBinding, report string) (string, error) {
 	if art.Type != contract.ArtifactImplementation || art.Verdict != "PASS" || art.Body == "" || len(predecessor) != 40 || len(candidate) != 40 || predecessor == candidate || checkpointPredecessor(st) != predecessor {
-		return fmt.Errorf("successful implementation checkpoint required")
+		return "", fmt.Errorf("successful implementation checkpoint required")
 	}
-	c := &CheckpointCompletion{Version: 1, NoRecordedHead: st.HeadSHA == "", Issue: n, Claim: st.Lease.ClaimID, Owner: owner, Predecessor: predecessor, Candidate: candidate, Branch: completionBranch(st), Bindings: ReviewBindings(st), Approval: completionApproval(st), Artifact: art}
+	c := &CheckpointCompletion{Version: 1, NoRecordedHead: st.HeadSHA == "", Issue: n, Claim: st.Lease.ClaimID, Owner: owner, Predecessor: predecessor, Candidate: candidate, Branch: completionBranch(st), Bindings: ReviewBindings(st), Approval: completionApproval(st), Artifact: art, Repair: repair}
+	var err error
 	c.Tree, err = m.implementationTree(ctx, candidate)
 	if err != nil {
-		return err
+		return "", err
 	}
-	report, err := safefs.ReadFile(workspace.WorktreePath(m.repoRoot, n), ".swarm/active/IMPLEMENTATION.md", 1<<20)
-	if err != nil || len(bytes.TrimSpace(report)) == 0 {
-		return fmt.Errorf("completion report unavailable")
+	if repair == nil {
+		data, err := safefs.ReadFile(workspace.WorktreePath(m.repoRoot, n), ".swarm/active/IMPLEMENTATION.md", 1<<20)
+		if err != nil {
+			return "", fmt.Errorf("completion report unavailable")
+		}
+		report = string(data)
 	}
-	c.Report = hash(string(report))
-	if err = m.checkCompletion(ctx, st, c); err != nil {
-		return err
+	if strings.TrimSpace(report) == "" {
+		return "", fmt.Errorf("completion report unavailable")
+	}
+	c.Report = hash(report)
+	if repair != nil {
+		err = m.checkCompletionOutput(ctx, st, c)
+	} else {
+		err = m.checkCompletion(ctx, st, c)
+	}
+	if err != nil {
+		return "", err
 	}
 	root, repo, err := m.completionRoot(ctx, true)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer root.Close()
 	c.Repository = repo
 	lock, err := root.OpenLock("storage.lock")
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer lock.Close()
 	if err = filelock.LockExclusive(lock); err != nil {
-		return err
+		return "", err
 	}
 	defer filelock.Unlock(lock)
 	// A private directory is exclusively created before the first key write.
@@ -165,36 +183,39 @@ func (m *Manager) SaveCheckpointCompletion(ctx context.Context, n int, owner, pr
 	key, err := root.ReadFile("key/material", 32)
 	if errors.Is(err, os.ErrNotExist) {
 		if err = root.Mkdir("key", 0700); err != nil {
-			return fmt.Errorf("completion key initialization interrupted")
+			return "", fmt.Errorf("completion key initialization interrupted")
 		}
 		key = make([]byte, 32)
 		if _, err = rand.Read(key); err != nil {
-			return err
+			return "", err
 		}
 		if err = root.WriteFileDurable("key/material", key, 0600); err != nil {
-			return err
+			return "", err
 		}
 	} else if err != nil {
-		return err
+		return "", err
 	}
 	if len(key) != 32 {
-		return fmt.Errorf("invalid completion key")
+		return "", fmt.Errorf("invalid completion key")
 	}
 	if _, err = root.Lstat(completionName(n)); !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("pending completion must be recovered before implementation")
+		return "", fmt.Errorf("pending completion must be recovered before implementation")
 	}
 	payload, err := json.Marshal(c)
 	if err != nil {
-		return err
+		return "", err
 	}
 	raw, err := json.Marshal(completionEnvelope{payload, completionMAC(key, payload)})
 	if err != nil {
-		return err
+		return "", err
 	}
 	if len(raw) > completionLimit {
-		return fmt.Errorf("completion exceeds size limit")
+		return "", fmt.Errorf("completion exceeds size limit")
 	}
-	return root.WriteFileDurable(completionName(n), raw, 0600)
+	if err = root.WriteFileDurable(completionName(n), raw, 0600); err != nil {
+		return "", err
+	}
+	return hash(string(payload)), nil
 }
 
 // InspectCheckpointCompletion distinguishes absent storage from invalid present
@@ -255,6 +276,21 @@ func (m *Manager) checkCompletion(ctx context.Context, st *IssueState, c *Checkp
 	if err := m.checkStateClaim(ctx, c.Issue, c.Owner, st); err != nil {
 		return err
 	}
+	issue, err := m.tracker.GetIssue(ctx, c.Issue)
+	if err != nil {
+		return err
+	}
+	wu, err := contract.ParseWorkUnitFromIssue(c.Issue, issue.Title, issue.Body)
+	if err != nil {
+		return err
+	}
+	if err = VerifyApproval(st, wu); err != nil {
+		return err
+	}
+	return m.checkCompletionOutput(ctx, st, c)
+}
+
+func (m *Manager) checkCompletionOutput(ctx context.Context, st *IssueState, c *CheckpointCompletion) error {
 	if pending := st.DroppedCheckpoint; pending != nil {
 		// Re-approval retired a checkpoint the base already contains. The first
 		// new checkpoint replaces it, so apply the same identity and ancestry
@@ -269,17 +305,6 @@ func (m *Manager) checkCompletion(ctx context.Context, st *IssueState, c *Checkp
 		if c.Predecessor != st.BaseSHA || err != nil || !ancestor {
 			return fmt.Errorf("%w: first checkpoint must descend from approved base", ErrClaimFence)
 		}
-	}
-	issue, err := m.tracker.GetIssue(ctx, c.Issue)
-	if err != nil {
-		return err
-	}
-	wu, err := contract.ParseWorkUnitFromIssue(c.Issue, issue.Title, issue.Body)
-	if err != nil {
-		return err
-	}
-	if err = VerifyApproval(st, wu); err != nil {
-		return err
 	}
 	if c.Artifact.Type != contract.ArtifactImplementation || c.Artifact.Verdict != "PASS" || c.Artifact.Metadata["head_sha"] != c.Candidate {
 		return fmt.Errorf("invalid completion artifact")
@@ -315,6 +340,9 @@ func (m *Manager) RecoverCheckpointCompletion(ctx context.Context, n int, owner 
 	}
 	if c == nil {
 		return nil, fmt.Errorf("missing completion receipt")
+	}
+	if c.Repair != nil {
+		return m.RecoverRepairCompletion(ctx, n, owner, c.receiptID)
 	}
 	st, _, err := m.load(ctx, n)
 	if err != nil {
@@ -357,35 +385,43 @@ func (m *Manager) RecoverCheckpointCompletion(ctx context.Context, n int, owner 
 	if err = VerifyTrustedImplementation(st, c.Candidate, c.Tree, c.Branch); err != nil {
 		return nil, err
 	}
+	if err := m.removeCheckpointCompletion(ctx, c); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+func (m *Manager) removeCheckpointCompletion(ctx context.Context, c *CheckpointCompletion) error {
+	n := c.Issue
 	// Removal follows durable trusted state. Failure keeps an idempotent receipt.
 	root, repo, err := m.completionRoot(ctx, false)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer root.Close()
 	lock, err := root.OpenLock("storage.lock")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer lock.Close()
 	if err = filelock.LockExclusive(lock); err != nil {
-		return nil, err
+		return err
 	}
 	defer filelock.Unlock(lock)
 	current, _, err := readCheckpointCompletion(root, repo, n)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if current == nil {
-		return st, nil
+		return nil
 	}
 	if current.receiptID != c.receiptID {
-		return nil, ErrClaimFence
+		return ErrClaimFence
 	}
 	if err = root.Remove(completionName(n)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return err
 	}
-	return st, nil
+	return nil
 }
 
 func (m *Manager) completionEligibility(ctx context.Context, st *IssueState, c *CheckpointCompletion) error {

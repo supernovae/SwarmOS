@@ -751,7 +751,7 @@ func TestIssue466StatusSelectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts := &RootOptions{Repo: "owner/repo with spaces", RepoRoot: "/checkout with spaces", UpstreamRemote: "upstream space"}
-	a := (stopContext{opts: opts, number: n, resource: "issue"}).statusAction(st, wu, cfg, nil, nil, "alice", st.Lease.ClaimID, time.Now())
+	a := (stopContext{opts: opts, number: n, resource: "issue"}).statusAction(st, wu, cfg, nil, nil, "alice", st.Lease.ClaimID, time.Now(), nil)
 	if a == nil {
 		t.Fatal("no action")
 	}
@@ -861,7 +861,7 @@ func TestRequiredCheckLimitNextAction(t *testing.T) {
 				current := *st
 				current.Artifacts = append(append([]contract.Artifact{}, st.Artifacts...), contract.Artifact{Type: contract.ArtifactValidation, Verdict: "FAIL", Metadata: map[string]string{"validation_trusted_origin": "coordinator", "head_sha": st.HeadSHA, "base_sha": st.BaseSHA, validation.LimitMetadataKey: outcome}})
 				status := func() *NextAction {
-					return c.statusAction(&current, wu, cfg, nil, nil, "alice", st.Lease.ClaimID, time.Now())
+					return c.statusAction(&current, wu, cfg, nil, nil, "alice", st.Lease.ClaimID, time.Now(), nil)
 				}
 				repairData, _ := json.Marshal(validation.RepairSummary{HeadSHA: st.HeadSHA})
 				current.Artifacts[len(current.Artifacts)-1].Metadata[validation.RepairMetadataKey] = string(repairData)

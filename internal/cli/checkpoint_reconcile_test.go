@@ -956,3 +956,64 @@ func snapshotDiff(before, after map[string]string) string {
 	}
 	return strings.Join(changed, ", ")
 }
+
+func TestPolicyRefreshCheckpointRecovery(t *testing.T) {
+	t.Setenv("SWARM_EXECUTION_MODE", "trusted-local")
+	f := newCLIFixture(t)
+	f.setenv("SWARM_EXECUTION_MODE", "trusted-local")
+	ctx := context.Background()
+	policyRefreshCLIOrigin(t, f.root)
+	n := f.create(t, "human")
+	number := strconv.Itoa(n)
+	if _, err := f.manager.ApproveTask(ctx, n, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := f.manager.Acquire(ctx, n, "alice", "mock", "plan", time.Hour, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, branch, err := workspace.ProvisionAt(f.root, n, "Approved task", st.BaseSHA, st.Branch, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "feature.txt"), []byte("preserved checkpoint\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prGit(t, path, "add", "feature.txt")
+	prGit(t, path, "commit", "-m", "task checkpoint")
+	expected := prGit(t, path, "rev-parse", "HEAD")
+	if _, err := f.manager.RecordCheckpoint(ctx, n, "alice", branch, expected); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.manager.Release(ctx, n, "alice", "pause"); err != nil {
+		t.Fatal(err)
+	}
+
+	prGit(t, f.root, "commit", "--allow-empty", "-m", "new upstream base")
+	prGit(t, f.root, "push", "origin", "HEAD:refs/heads/main")
+	newBase := prGit(t, f.root, "rev-parse", "HEAD")
+	var preview policyRefreshOutput
+	result := f.must(t, "issue", "refresh", number, "--json")
+	if err := json.Unmarshal([]byte(result), &preview); err != nil || preview.CheckpointHead != expected || preview.Expect == "" {
+		t.Fatalf("checkpoint preview: %v\n%s", err, result)
+	}
+	f.must(t, "issue", "refresh", number, "--apply", "--expect", preview.Expect)
+	if prGit(t, path, "rev-parse", "HEAD") != expected || f.state(t, n).HeadSHA != expected {
+		t.Fatal("refresh moved the recorded checkpoint or worktree")
+	}
+
+	prGit(t, path, "merge", "--no-edit", newBase)
+	candidate := prGit(t, path, "rev-parse", "HEAD")
+	before, rev, err := f.manager.Store().Load(ctx, n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery := f.must(t, "issue", "reconcile", number, "--checkpoint", "--dry-run", "--expected-head", expected, "--candidate-head", candidate)
+	if !strings.Contains(recovery, "Dry run: true") || !strings.Contains(recovery, "fresh plan review required: true") {
+		t.Fatalf("recovery plan did not preserve the human gate: %s", recovery)
+	}
+	after, afterRev, err := f.manager.Store().Load(ctx, n)
+	if err != nil || !bytes.Equal(before, after) || rev != afterRev || prGit(t, path, "rev-parse", "HEAD") != candidate {
+		t.Fatalf("recovery preview mutated the released checkpoint or candidate: %v", err)
+	}
+}

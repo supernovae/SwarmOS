@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/supernovae/swarmos/internal/testutil/gitfixture"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -180,6 +182,183 @@ func TestHumanPlanKeptOnPolicyChange(t *testing.T) {
 			}
 			if _, superseded := SupersededReview(st); superseded || st.CarryReason != "" || VerifyApproval(st, wu) != nil {
 				t.Fatalf("fresh human review did not satisfy the gate: %+v", st)
+			}
+		})
+	}
+}
+
+func TestPolicyRefreshMigration(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"changed policy", "lower policy gate", "equivalent base", "legacy policy tree"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			m, local, issue := testManager(t)
+			n := issue.Number
+			refreshFixtureRemote(t, m.repoRoot)
+			if kind == "lower policy gate" {
+				issue.Body = strings.Replace(issue.Body, "gate: human\n", "", 1)
+				if _, err := local.UpdateIssueBody(ctx, n, issue.Body); err != nil {
+					t.Fatal(err)
+				}
+				name := ".swarm/config.yaml"
+				config, err := os.ReadFile(filepath.Join(m.repoRoot, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				refreshFixtureCommit(t, m.repoRoot, name, strings.Replace(string(config), "default_gate: agent", "default_gate: human", 1))
+				refreshFixtureGit(t, m.repoRoot, "push", "origin", "HEAD:refs/heads/main")
+				if _, err := m.ApproveTask(ctx, n, "local-dev"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			base := refreshFixtureGit(t, m.repoRoot, "rev-parse", "HEAD")
+			if _, err := m.Acquire(ctx, n, "local-dev", "mock", "plan", time.Hour, 1); err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range []contract.Artifact{
+				{Type: contract.ArtifactDesign, Producer: "mock", Summary: "plan", Body: "reviewed plan"},
+				{Type: contract.ArtifactTestPlan, Producer: "mock", Summary: "tests", Body: "reviewed tests"},
+			} {
+				if _, err := m.UpdateArtifact(ctx, n, "local-dev", a); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := m.RecordHumanReview(ctx, n, "APPROVED", "original decision"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Release(ctx, n, "local-dev", "test release"); err != nil {
+				t.Fatal(err)
+			}
+			taskPath := filepath.Join(t.TempDir(), "task")
+			refreshFixtureGit(t, m.repoRoot, "worktree", "add", "-b", "task", taskPath, base)
+			head := refreshFixtureCommit(t, taskPath, "task.txt", "checkpoint\n")
+			old, rev, err := m.load(ctx, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old.Branch, old.HeadSHA, old.CheckpointHeads = "task", head, []string{head}
+			if kind == "legacy policy tree" {
+				old.PolicyTreeDigest = ""
+			}
+			if _, err := m.save(ctx, n, rev, old); err != nil {
+				t.Fatal(err)
+			}
+			other, err := local.CreateIssue(ctx, "Other task", testWorkUnit(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.ApproveTask(ctx, other.Number, "local-dev"); err != nil {
+				t.Fatal(err)
+			}
+			_, otherRev, err := m.load(ctx, other.Number)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			switch kind {
+			case "changed policy":
+				name := ".swarm/config.yaml"
+				config, err := os.ReadFile(filepath.Join(m.repoRoot, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				refreshFixtureCommit(t, m.repoRoot, name, strings.Replace(string(config), "security:\n", "security:\n  independent_review: true\n", 1))
+			case "lower policy gate":
+				name := ".swarm/config.yaml"
+				config, err := os.ReadFile(filepath.Join(m.repoRoot, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				refreshFixtureCommit(t, m.repoRoot, name, strings.Replace(string(config), "default_gate: human", "default_gate: agent", 1))
+			default:
+				refreshFixtureCommit(t, m.repoRoot, "baseline.txt", "new base, same policy\n")
+			}
+			refreshFixtureGit(t, m.repoRoot, "push", "origin", "HEAD:refs/heads/main")
+			preview, err := m.PreviewPolicyRefresh(ctx, n)
+			if err != nil || preview.Expect == "" || preview.Target.Base == base {
+				t.Fatalf("preview %+v: %v", preview, err)
+			}
+			out, err := m.ApplyPolicyRefresh(ctx, n, "local-dev", preview.Expect)
+			if err != nil || out.Result != "refreshed" {
+				t.Fatalf("apply %+v: %v", out, err)
+			}
+			st, afterRev, err := m.load(ctx, n)
+			if err != nil || st.HeadSHA != head || st.Branch != "task" || !slices.Equal(st.CheckpointHeads, []string{head}) {
+				t.Fatalf("checkpoint not preserved: %+v %v", st, err)
+			}
+			wu, err := contract.ParseWorkUnitFromIssue(n, issue.Title, issue.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch kind {
+			case "changed policy", "lower policy gate":
+				if _, ok := SupersededReview(st); !ok || st.EffectiveGate != contract.GateHuman || !errors.Is(VerifyApproval(st, wu), ErrApprovalRequired) {
+					t.Fatalf("old decision still usable: %+v", st.Artifacts)
+				}
+			case "equivalent base":
+				if err := VerifyApproval(st, wu); err != nil {
+					t.Fatalf("equivalent policy did not carry valid approval: %v", err)
+				}
+			case "legacy policy tree":
+				if len(st.Artifacts) != 0 || st.ApprovalTransition != nil || !errors.Is(VerifyApproval(st, wu), ErrApprovalRequired) {
+					t.Fatalf("legacy review was carried: %+v", st)
+				}
+			}
+
+			firstProjection, err := local.ListComments(ctx, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, err := m.PreviewPolicyRefresh(ctx, n)
+			if err != nil || current.Expect == "" || current.Action != fmt.Sprintf("swarm issue status %d", n) {
+				t.Fatalf("current checkpoint preview %+v: %v", current, err)
+			}
+			for _, token := range []string{preview.Expect, current.Expect} {
+				retry, err := m.ApplyPolicyRefresh(ctx, n, "local-dev", token)
+				if err != nil || retry.Result != "unchanged" {
+					t.Fatalf("retry %+v: %v", retry, err)
+				}
+			}
+			after, retryRev, err := m.load(ctx, n)
+			if err != nil || retryRev != afterRev || !after.ApprovedAt.Equal(st.ApprovedAt) {
+				t.Fatalf("retry wrote approval again: %s -> %s: %v", afterRev, retryRev, err)
+			}
+			projections, err := local.ListComments(ctx, n)
+			if err != nil || !reflect.DeepEqual(firstProjection, projections) {
+				t.Fatalf("retry changed projections: %v", err)
+			}
+			if _, nowOther, err := m.load(ctx, other.Number); err != nil || nowOther != otherRev {
+				t.Fatalf("refresh changed the other issue: %v", err)
+			}
+
+			if kind == "changed policy" {
+				if _, err := m.RecordHumanReview(ctx, n, "APPROVED", "own review"); !errors.Is(err, ErrPlanApprovalRequired) {
+					t.Fatalf("claim owner's verdict accepted: %v", err)
+				}
+				m.tracker = local.WithUser("independent-maintainer", "OWNER")
+				st, err = m.RecordHumanReview(ctx, n, "APPROVED", "current policy and plan")
+				if err != nil || VerifyApproval(st, wu) != nil {
+					t.Fatalf("independent review failed: %v", err)
+				}
+				for _, kind := range []contract.ArtifactType{contract.ArtifactDesign, contract.ArtifactTestPlan} {
+					raw, err := json.Marshal(st)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var edited IssueState
+					if err := json.Unmarshal(raw, &edited); err != nil {
+						t.Fatal(err)
+					}
+					for i := range edited.Artifacts {
+						if a := &edited.Artifacts[i]; a.Type == kind {
+							a.Body += "\nchanged"
+						}
+					}
+					if !errors.Is(VerifyApproval(&edited, wu), ErrApprovalRequired) {
+						t.Fatalf("old review accepted changed %s artifact", kind)
+					}
+				}
 			}
 		})
 	}

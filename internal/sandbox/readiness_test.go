@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/supernovae/swarmos/internal/testutil"
 )
 
 func writeReadinessFixture(t *testing.T, root string, files map[string]string) {
@@ -630,6 +632,35 @@ func TestReadinessRoleBoundaryPolicies(t *testing.T) {
 	}
 }
 
+func TestNativeReadinessPrivateCodexHome(t *testing.T) {
+	requireLinuxInspection(t)
+	isolateRuntimeControl(t)
+	useUserCache(t)
+	ctx, complete := fixturePreparation(t, cacheTestRepo(t))
+	defer complete()
+	dir := t.TempDir()
+	t.Setenv("CODEX_HOME", filepath.Join(dir, "absent-host-home"))
+	binary := filepath.Join(dir, "codex")
+	countingCodex(t, dir, "codex-inspection", "0.163.0")
+	const launcher = `#!/bin/sh
+for arg; do
+    if [ "$arg" = "check-readiness-home" ]; then
+        [ "$CODEX_HOME" = "$PWD/codex-config" ] || exit 1
+        exec stat -c '%a' -- "$CODEX_HOME"
+    fi
+done
+exec "$0-inspection" "$@"
+`
+	if err := testutil.WriteExecutable(binary, []byte(launcher), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var output, diagnostics readinessOutput
+	err := RunNativeReadiness(ctx, t.TempDir(), binary, "check-readiness-home", WorkerOptions{Role: "tester"}, &output, &diagnostics)
+	if err != nil || strings.TrimSpace(string(output.data)) != "700" {
+		t.Fatalf("private Codex home: mode=%q diagnostics=%s err=%v", output.data, diagnostics.data, err)
+	}
+}
+
 func TestReadinessBoundaryExecution(t *testing.T) {
 	ctx := t.Context()
 	for _, name := range []string{"native", "delegated"} {
@@ -640,9 +671,17 @@ func TestReadinessBoundaryExecution(t *testing.T) {
 				if binary == "" {
 					t.Skip("set SWARM_TEST_CODEX_BINARY for the real native probe route")
 				}
+				var err error
+				binary, err = filepath.EvalSymlinks(binary)
+				if err != nil {
+					t.Fatal(err)
+				}
 				if err := CheckNativeCodex(ctx, binary); err != nil {
 					t.Skipf("native sandbox canaries cannot qualify this test host: %v", err)
 				}
+				// The probe must start with its own initialized Codex home even
+				// when the host has an unusable override.
+				t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "missing"))
 			} else {
 				requireExecutor(t)
 				if err := CheckToolExecutor(ctx); err != nil {

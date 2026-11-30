@@ -73,6 +73,7 @@ func recordedStop(st *lease.IssueState, now time.Time) *stoppedAt {
 }
 
 type issueStatus struct {
+	RoadmapDraft    *lease.RoadmapDraftStatus  `json:"roadmap_draft,omitempty"`
 	KnownGaps       []validation.AcceptanceGap `json:"known_gaps,omitempty"`
 	StoppedAt       *stoppedAt                 `json:"stopped_at,omitempty"`
 	NextAction      *NextAction                `json:"next_action,omitempty"`
@@ -154,6 +155,20 @@ func newStatusCmd(options *RootOptions) *cobra.Command {
 					provenance = append(provenance, state.Attestations...)
 				}
 				entry := issueStatus{PlanReplanLimit: new(int), Repository: target.Repo, Issue: issue, State: state, Provenance: provenance, RoleRuns: lease.RoleRuns(state)}
+				entry.RoadmapDraft, err = manager.InspectRoadmapDraft(cmd.Context(), state, issue)
+				if err != nil {
+					return err
+				}
+				if draft := entry.RoadmapDraft; draft != nil {
+					entry.PlanReplanLimit = nil
+					if draft.Kind == lease.RoadmapNeedsApproval && !options.Fork {
+						selected := *options
+						selected.Repo, selected.RepoRoot = target.Repo, target.Path
+						entry.NextAction = (stopContext{opts: &selected}).taskApproval(issue.Number)
+					}
+					entries = append(entries, entry)
+					continue
+				}
 				wu, parseErr := manager.ResolveWorkUnit(cmd.Context(), state, issue)
 				if parseErr == nil {
 					r := lease.RecordedReadiness(state, wu.Acceptance)
@@ -260,6 +275,16 @@ func newStatusCmd(options *RootOptions) *cobra.Command {
 		for _, entry := range entries {
 			if entry.State == nil {
 				fmt.Fprintf(cmd.OutOrStdout(), "%s #%d draft/unapproved: %s\n", entry.Repository, entry.Issue.Number, entry.Issue.Title)
+				continue
+			}
+			if draft := entry.RoadmapDraft; draft != nil {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s #%d %s\n", entry.Repository, entry.Issue.Number, draft.Reason)
+				if b := draft.Binding; b != nil {
+					fmt.Fprintf(cmd.OutOrStdout(), "  Roadmap %s @ %s, parent #%d, WorkUnit %s\n", b.Path, b.Commit, b.Parent, b.Digest)
+				}
+				if entry.NextAction != nil {
+					fmt.Fprintln(cmd.OutOrStdout(), strings.TrimPrefix(renderNextAction(entry.NextAction), "\n"))
+				}
 				continue
 			}
 			if d := entry.Decomposition; d != nil {

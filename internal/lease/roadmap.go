@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -193,6 +194,64 @@ func (m *Manager) checkRoadmapPublicationAdmission(ctx context.Context, st *Issu
 		return fmt.Errorf("%w: finish roadmap publication for issue #%d under parent #%d", ErrClaimFence, issue.Number, parent)
 	}
 	return nil
+}
+
+// RoadmapNeedsApproval identifies a verified draft eligible for explicit approval.
+const RoadmapNeedsApproval = "roadmap_needs_approval"
+
+// RoadmapDraftStatus describes publication and initial approval without loading
+// execution policy or treating the roadmap commit as an approval base.
+type RoadmapDraftStatus struct {
+	Kind    string          `json:"kind"`
+	Reason  string          `json:"reason"`
+	Binding *RoadmapBinding `json:"binding,omitempty"`
+}
+
+// InspectRoadmapDraft recognizes ledger records written solely by publication.
+// Records with any approval, execution, or recovery evidence use normal status.
+func (m *Manager) InspectRoadmapDraft(ctx context.Context, st *IssueState, issue *tracker.Issue) (*RoadmapDraftStatus, error) {
+	if st == nil {
+		return nil, nil
+	}
+	rest := *st
+	rest.Roadmap, rest.RoadmapPublication, rest.RoadmapCreations, rest.RoadmapPending = nil, nil, nil, ""
+	if !reflect.DeepEqual(&rest, emptyRoadmapState(issue.Number)) {
+		return nil, nil
+	}
+	if st.Roadmap != nil || st.RoadmapPending != "" {
+		if issue.IsParent() || issue.IsPullRequest || st.RoadmapPublication != nil || len(st.RoadmapCreations) != 0 {
+			return nil, fmt.Errorf("issue #%d has conflicting roadmap publication state", issue.Number)
+		}
+		if st.RoadmapPending != "" {
+			return &RoadmapDraftStatus{Kind: "roadmap_pending", Reason: "Resume the reviewed repo plan to finish publication."}, nil
+		}
+		unit, err := m.ResolveWorkUnit(ctx, st, issue)
+		if err != nil {
+			return nil, err
+		}
+		draft := &RoadmapDraftStatus{Kind: "roadmap_draft_blocked", Binding: st.Roadmap}
+		if err := m.checkRoadmapPublicationAdmission(ctx, st, issue, unit); err != nil {
+			draft.Reason = err.Error()
+			return draft, nil
+		}
+		if err := RoadmapDraftAdmission(issue.Number, st, issue, ""); err != nil {
+			draft.Reason = err.Error()
+			return draft, nil
+		}
+		if err := m.checkArchiveAdmission(ctx, issue.Number); err != nil {
+			draft.Reason = err.Error()
+			return draft, nil
+		}
+		draft.Kind, draft.Reason = RoadmapNeedsApproval, "The reviewed Git WorkUnit requires explicit task approval."
+		return draft, nil
+	}
+	if issue.IsParent() && (st.RoadmapPublication != nil || len(st.RoadmapCreations) != 0) {
+		if st.RoadmapPublication != nil && !st.RoadmapPublication.Complete {
+			return &RoadmapDraftStatus{Kind: "roadmap_parent_pending", Reason: "Resume the reviewed repo plan to finish publication."}, nil
+		}
+		return &RoadmapDraftStatus{Kind: "roadmap_parent", Reason: "This issue tracks roadmap publication for its children."}, nil
+	}
+	return nil, nil
 }
 
 // LoadWorkUnit is for callers that do not already hold a ledger snapshot.

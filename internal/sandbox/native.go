@@ -1300,7 +1300,13 @@ func RunNativeReadiness(ctx context.Context, dir, binary, command string, opts W
 		if err := guard(); err != nil {
 			return err
 		}
-		env := append(nativeEnv(codexHostHome(scratch), false, opts.Dependencies), "CODEX_HOME="+filepath.Join(scratch, "codex-config"))
+		// Codex requires an explicit CODEX_HOME to exist before startup. Keep
+		// the probe's home empty and private, separate from the user's login.
+		codexHome := filepath.Join(scratch, "codex-config")
+		if err := os.Mkdir(codexHome, 0700); err != nil {
+			return fmt.Errorf("create native readiness Codex home: %w", err)
+		}
+		env := append(nativeEnv(codexHostHome(scratch), false, opts.Dependencies), "CODEX_HOME="+codexHome)
 		return runNativeCommand(ctx, binary, scratch, env, args, nil, stdout, stderr)
 	})
 }

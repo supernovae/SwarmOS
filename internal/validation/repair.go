@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/supernovae/swarmos/internal/storageuse"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -24,7 +23,10 @@ import (
 	"github.com/supernovae/swarmos/internal/contract"
 	"github.com/supernovae/swarmos/internal/gitcredential"
 	"github.com/supernovae/swarmos/internal/safefs"
+	"github.com/supernovae/swarmos/internal/storageuse"
 	"github.com/supernovae/swarmos/internal/workspace"
+	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
 )
 
 // RepairFile is the coordinator-written repair brief in .swarm/active. Agents
@@ -224,9 +226,15 @@ func diagnoseRepairTree(ctx context.Context, runner *checkRunner, report *Valida
 	}()
 	defer base.close()
 	durations := map[string]time.Duration{}
+	approvedCommands := map[string]string{}
 	if spec, err := loadTrustedValidationSpecContext(ctx, runner.worktree, report.BaseSHA); err == nil {
 		for _, c := range spec.RequiredChecks {
 			durations[c.Name] = checkTimeout(c.Timeout)
+			if _, duplicate := approvedCommands[c.Name]; duplicate {
+				approvedCommands[c.Name] = ""
+			} else {
+				approvedCommands[c.Name] = c.Command
+			}
 		}
 	}
 	checkpoint := &baseRerun{runner: runner}
@@ -291,6 +299,13 @@ func diagnoseRepairTree(ctx context.Context, runner *checkRunner, report *Valida
 			check.Unattributed = append(check.Unattributed, EscapeDiagnostic(pkg))
 		}
 		cmd, recognized := parseGoTestAll(evidence.source)
+		var selectors []string
+		if !recognized {
+			cmd, selectors = parseScopedRepairGoTest(evidence.source)
+			recognized = len(selectors) > 0
+		}
+		scoped := len(selectors) > 0
+		approved := evidence.source == outcome.Command && evidence.source == approvedCommands[outcome.Name]
 		attributed := map[string]bool{}
 		for _, failure := range evidence.tests {
 			attributed[EscapeDiagnostic(failure.name)] = true
@@ -298,13 +313,17 @@ func diagnoseRepairTree(ctx context.Context, runner *checkRunner, report *Valida
 			switch {
 			case !recognized:
 				test.Reason = "the check is not a recognized go test ./... command"
-			case outcome.InfrastructureError:
+			case scoped && !approved:
+				test.Reason = "the command does not match a unique approved check"
+			case scoped && evidence.truncated:
+				test.Reason = "the original test evidence is incomplete"
+			case outcome.InfrastructureError || (scoped && outcome.Outcome == OutcomeTimeLimit):
 				test.Reason = "the check did not complete"
 			case reruns >= maxRepairReruns:
 				test.Reason = fmt.Sprintf("more than %d failing tests; not rerun", maxRepairReruns)
 			default:
 				reruns++
-				test.Classification, test.Reason = classify(ctx, runner, base, cmd, failure, report.ModifiedFiles, checkTimeout(""))
+				test.Classification, test.Reason = classify(ctx, runner, base, cmd, selectors, failure, report.ModifiedFiles, checkTimeout(""))
 			}
 			summary.Tests = append(summary.Tests, test)
 		}
@@ -332,26 +351,152 @@ func diagnoseRepairTree(ctx context.Context, runner *checkRunner, report *Valida
 	return summary
 }
 
+// parseScopedRepairGoTest recognizes only direct go test commands with
+// literal repo-relative package selectors and the existing inline flag syntax.
+func parseScopedRepairGoTest(command string) (goTestCommand, []string) {
+	var cmd goTestCommand
+	for _, r := range command {
+		if !safeShellRune(r) && r != ' ' && r != '\t' {
+			return cmd, nil
+		}
+	}
+	fields := strings.Fields(command)
+	if len(fields) < 3 || fields[0] != "go" || fields[1] != "test" {
+		return cmd, nil
+	}
+	var selectors []string
+	for _, field := range fields[2:] {
+		if selector, ok := strings.CutPrefix(field, "./"); ok {
+			dir := strings.TrimSuffix(selector, "/...")
+			if !literalRepairDir(dir) {
+				return cmd, nil
+			}
+			selectors = append(selectors, selector)
+			continue
+		}
+		name, value, hasValue := strings.Cut(field, "=")
+		flag, ok := goTestFlags[name]
+		if !ok || flag.value != hasValue || (hasValue && value == "") {
+			return cmd, nil
+		}
+		cmd.flags = append(cmd.flags, field)
+	}
+	return cmd, selectors
+}
+
+func literalRepairDir(dir string) bool {
+	return validImportPath(dir) && module.CheckImportPath(dir) == nil &&
+		!strings.Contains(dir, "...") && !strings.HasSuffix(dir, ".go")
+}
+
+func scopedRepairDirFor(modulePath, pkg string, selectors []string) string {
+	dir, ok := strings.CutPrefix(pkg, modulePath+"/")
+	if modulePath == "" || !ok || !literalRepairDir(dir) {
+		return ""
+	}
+	for _, selector := range selectors {
+		root, recursive := strings.CutSuffix(selector, "/...")
+		if !recursive && dir == root {
+			return dir
+		}
+		if recursive && !goIgnoredDir(dir) && (dir == root || strings.HasPrefix(dir, root+"/")) {
+			return dir
+		}
+	}
+	return ""
+}
+
+// repairModule reads a bounded, regular root go.mod from the checkout.
+func repairModule(root string) string {
+	data, err := safefs.ReadFile(root, "go.mod", maxTestSource)
+	if err != nil {
+		return ""
+	}
+	file, err := modfile.Parse("go.mod", data, nil)
+	// An ignore directive changes Go pattern expansion. Leave such modules
+	// unclassified unless their effective package scope can be proven.
+	if err != nil || file.Module == nil || len(file.Ignore) > 0 {
+		return ""
+	}
+	return file.Module.Mod.Path
+}
+
+// scopedRepairCheckout rejects workspace overrides and paths that could
+// redirect Go away from the approved root module.
+func scopedRepairCheckout(root, dir string) bool {
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	for ancestor := root; ; ancestor = filepath.Dir(ancestor) {
+		if _, err := os.Lstat(filepath.Join(ancestor, "go.work")); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		if ancestor == filepath.Dir(ancestor) {
+			break
+		}
+	}
+	current := root
+	for _, part := range strings.Split(dir, "/") {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err != nil || !info.IsDir() {
+			return false
+		}
+		if _, err := os.Lstat(filepath.Join(current, "go.mod")); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
 // classify reruns one failing test once on the candidate, then, when it
-// still fails, once at the approved base. A test that does not exist at the
-// base is a regression when a changed test file defines it.
-func classify(ctx context.Context, runner *checkRunner, base *baseRerun, cmd goTestCommand, failure goFailure, changed []string, duration time.Duration) (TestClassification, string) {
-	command, err := rerunCommand(cmd, failure)
+// still fails, once at the approved base. Legacy all-package checks can also
+// infer a regression from a changed test file when the base lacks the test.
+func classify(ctx context.Context, runner *checkRunner, base *baseRerun, cmd goTestCommand, selectors []string, failure goFailure, changed []string, duration time.Duration) (TestClassification, string) {
+	var baseRunner *checkRunner
+	target := failure.pkg
+	scoped := len(selectors) > 0
+	if scoped {
+		var err error
+		baseRunner, err = base.prepare(ctx)
+		if err != nil {
+			return TestUnclassified, "approved base checkout: " + EscapeDiagnostic(err.Error())
+		}
+		// The detached checkout supplies the approved module declaration.
+		modulePath := repairModule(baseRunner.worktree)
+		dir := scopedRepairDirFor(modulePath, failure.pkg, selectors)
+		if dir == "" {
+			return TestUnclassified, "the package is outside the approved Go selectors"
+		}
+		if repairModule(runner.worktree) != modulePath ||
+			!scopedRepairCheckout(runner.worktree, dir) || !scopedRepairCheckout(baseRunner.worktree, dir) {
+			return TestUnclassified, "the package cannot be resolved in the approved root module on both trees"
+		}
+		target = "./" + dir
+	}
+	command, err := rerunCommand(cmd, failure, target)
 	if err != nil {
 		return TestUnclassified, EscapeDiagnostic(err.Error())
 	}
-	candidate, reason := rerun(ctx, runner, command, failure.name, duration)
+	candidate, reason := rerun(ctx, runner, command, failure.name, duration, scoped)
 	switch candidate {
 	case rerunPassed:
 		return TestFlaky, ""
 	case rerunUnknown:
 		return TestUnclassified, "candidate rerun: " + reason
+	case rerunAbsent:
+		if scoped {
+			return TestUnclassified, "candidate rerun: " + reason
+		}
 	}
-	baseRunner, err := base.prepare(ctx)
-	if err != nil {
-		return TestUnclassified, "approved base checkout: " + EscapeDiagnostic(err.Error())
+	if baseRunner == nil {
+		baseRunner, err = base.prepare(ctx)
+		if err != nil {
+			return TestUnclassified, "approved base checkout: " + EscapeDiagnostic(err.Error())
+		}
 	}
-	result, reason := rerun(ctx, baseRunner, command, failure.name, duration)
+	result, reason := rerun(ctx, baseRunner, command, failure.name, duration, scoped)
 	switch result {
 	case rerunPassed:
 		return TestRegression, ""
@@ -360,7 +505,7 @@ func classify(ctx context.Context, runner *checkRunner, base *baseRerun, cmd goT
 	}
 	// Only a test the base package lacks, or a package the base lacks, is
 	// new; a base build failure or timeout stays unclassified.
-	absent := result == rerunAbsent || (reason == packageFailedReason && baseLacksPackage(ctx, runner.worktree, base.baseSHA, failure.pkg))
+	absent := !scoped && (result == rerunAbsent || (reason == packageFailedReason && baseLacksPackage(ctx, runner.worktree, base.baseSHA, failure.pkg)))
 	if absent {
 		if file, ok := candidateDefines(runner.worktree, changed, failure.pkg, failure.name); ok {
 			return TestRegression, "not at the approved base; defined in " + EscapeDiagnostic(file)
@@ -384,7 +529,7 @@ const packageFailedReason = "the package failed without a result for this test"
 // rerun runs command and reports whether name itself passed or failed. A
 // missing result line, a build failure, or a timeout is unknown, except that
 // a package that reports no tests to run lacks the test.
-func rerun(ctx context.Context, runner *checkRunner, command, name string, duration time.Duration) (rerunResult, string) {
+func rerun(ctx context.Context, runner *checkRunner, command, name string, duration time.Duration, scoped bool) (rerunResult, string) {
 	if ctx.Err() != nil {
 		return rerunUnknown, "diagnosis time limit reached"
 	}
@@ -403,6 +548,9 @@ func rerun(ctx context.Context, runner *checkRunner, command, name string, durat
 		line := strings.TrimLeft(scanner.Text(), " \t")
 		passed = passed || strings.HasPrefix(line, "--- PASS: "+name+" (")
 		failed = failed || strings.HasPrefix(line, "--- FAIL: "+name+" (")
+	}
+	if scoped && (output.overflow || scanner.Err() != nil || (passed && failed)) {
+		return rerunUnknown, "incomplete or conflicting test output"
 	}
 	var exitErr *exec.ExitError
 	switch {
@@ -510,7 +658,7 @@ var rerunFlags = map[string]bool{"-race": true, "-trimpath": true, "-tags": true
 
 // rerunCommand selects exactly one test of one package, uncached and verbose
 // so its own result line can be observed.
-func rerunCommand(cmd goTestCommand, failure goFailure) (string, error) {
+func rerunCommand(cmd goTestCommand, failure goFailure, target string) (string, error) {
 	if !validImportPath(failure.pkg) {
 		return "", errors.New("unsafe package path in check output")
 	}
@@ -531,7 +679,7 @@ func rerunCommand(cmd goTestCommand, failure goFailure) (string, error) {
 			command += " " + flag
 		}
 	}
-	return command + " -run '" + strings.Join(parts, "/") + "' '" + failure.pkg + "'", nil
+	return command + " -run '" + strings.Join(parts, "/") + "' '" + target + "'", nil
 }
 
 // baseRerun lazily checks out the approved base once for every base rerun.

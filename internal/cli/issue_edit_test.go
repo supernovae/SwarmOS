@@ -1408,6 +1408,52 @@ func TestCLIRoadmapRevisionApprovalAndWork(t *testing.T) {
 	if draft.Roadmap == nil || draft.BaseSHA != "" {
 		t.Fatalf("expected a bound draft without an approved base: %+v", draft)
 	}
+	trackerBefore, err := f.tracker.GetIssue(ctx, child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := contract.ParseWorkUnitFromIssue(child, trackerBefore.Title, trackerBefore.Body)
+	if err != nil || !slices.Equal(original.Acceptance, []string{"Original works"}) ||
+		!slices.Equal(original.ExpectedWrites, []string{"old.go"}) || len(original.DependsOn) != 0 {
+		t.Fatalf("expected the original tracker contract: %+v %v", original, err)
+	}
+	issues, err := f.tracker.ListIssues(ctx, tracker.IssueFilter{State: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	siblingIndex := slices.IndexFunc(issues, func(issue *tracker.Issue) bool {
+		return issue.Title == "New prerequisite"
+	})
+	if siblingIndex < 0 {
+		t.Fatal("missing published prerequisite")
+	}
+	sibling := issues[siblingIndex].Number
+
+	store := f.manager.Store()
+	_, revBefore, err := store.Load(ctx, child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linted := f.must(t, "issue", "lint", n, "--json")
+	var lint struct {
+		Status   string            `json:"status"`
+		WorkUnit contract.WorkUnit `json:"work_unit"`
+	}
+	if err := json.Unmarshal([]byte(linted), &lint); err != nil || lint.Status != "valid" ||
+		!slices.Equal(lint.WorkUnit.Acceptance, []string{"Revised works"}) ||
+		!slices.Equal(lint.WorkUnit.ExpectedWrites, []string{"new.go"}) ||
+		!slices.Equal(lint.WorkUnit.DependsOn, []int{sibling}) {
+		t.Fatalf("lint did not resolve the revised contract: %v %s", err, linted)
+	}
+	trackerAfter, err := f.tracker.GetIssue(ctx, child)
+	if err != nil || !reflect.DeepEqual(trackerAfter, trackerBefore) {
+		t.Fatalf("lint changed tracker issue: %v before=%+v after=%+v", err, trackerBefore, trackerAfter)
+	}
+	_, revAfter, err := store.Load(ctx, child)
+	if err != nil || revAfter != revBefore {
+		t.Fatalf("lint changed the child ledger revision: %v before=%q after=%q", err, revBefore, revAfter)
+	}
+
 	parent := strconv.Itoa(draft.Roadmap.Parent)
 	for _, args := range [][]string{{n, "--json"}, {parent, "--json"}, {"--json"}} {
 		out := f.must(t, append([]string{"issue", "status"}, args...)...)

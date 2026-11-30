@@ -352,6 +352,16 @@ func newIssueParentCmd(rootOpts *RootOptions, compatibility bool) *cobra.Command
 	return epicCmd
 }
 
+func decompositionMarkdownIDs(ids []string) string {
+	codes := make([]string, len(ids))
+	for i, id := range ids {
+		id = strings.NewReplacer("\r", `\r`, "\n", `\n`).Replace(id)
+		fence := strings.Repeat("`", strings.Count(id, "`")+1)
+		codes[i] = fence + " " + id + " " + fence
+	}
+	return strings.Join(codes, ", ")
+}
+
 func newDecomposeCmd(rootOpts *RootOptions) *cobra.Command {
 	var dryRun, acceptUncovered bool
 	var sequential bool
@@ -382,9 +392,34 @@ func newDecomposeCmd(rootOpts *RootOptions) *cobra.Command {
 			}
 			for _, c := range preview.Children {
 				w := c.WorkUnit
-				fmt.Fprintf(cmd.OutOrStdout(), "%s: %s; depends_on=%v external=%v; size=%s uncertainty=%s risk=%s profile=%s allow_harness_changes=%t\n", w.ID, w.Title, c.Dependencies, w.DependsOn, w.Size, w.Uncertainty, w.Risk, c.Profile, w.AllowHarnessChanges)
+				fmt.Fprintf(cmd.OutOrStdout(), "%s: %s; depends_on=[%s] external=%v; size=%s uncertainty=%s risk=%s profile=%s allow_harness_changes=%t\n", decompositionMarkdownIDs([]string{w.ID}), w.Title, decompositionMarkdownIDs(c.Dependencies), w.DependsOn, w.Size, w.Uncertainty, w.Risk, c.Profile, w.AllowHarnessChanges)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "Uncovered parent criteria: %v\n", preview.Uncovered)
+			out := cmd.OutOrStdout()
+			fmt.Fprintln(out, "\n### Recommended execution waves")
+			fmt.Fprintln(out)
+			for i, wave := range preview.ExecutionWaves {
+				fmt.Fprintf(out, "- Wave %d: %s\n", i+1, decompositionMarkdownIDs(wave))
+			}
+			fmt.Fprintln(out, "\n### Scheduling reasons")
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "Hard dependencies are prerequisites. Shared writes can separate otherwise-ready children. Unknown write scopes do not delay a wave and merit review before running work in parallel.")
+			fmt.Fprintln(out)
+			for _, child := range preview.ChildScheduling {
+				fmt.Fprintf(out, "- %s\n", decompositionMarkdownIDs([]string{child.ChildID}))
+				if len(child.HardDependencies) > 0 {
+					fmt.Fprintf(out, "  - Hard dependencies: %s\n", decompositionMarkdownIDs(child.HardDependencies))
+				}
+				if len(child.SharedWritesWith) > 0 {
+					fmt.Fprintf(out, "  - Shared writes with: %s\n", decompositionMarkdownIDs(child.SharedWritesWith))
+				}
+				if !child.WritesKnown {
+					fmt.Fprintln(out, "  - Unknown write scope")
+				}
+				if len(child.UnknownWith) > 0 {
+					fmt.Fprintf(out, "  - Unknown write overlap with: %s\n", decompositionMarkdownIDs(child.UnknownWith))
+				}
+			}
 			return nil
 		}
 		token, err := lease.LoadClaimToken(repoRoot, parentNum)

@@ -939,10 +939,20 @@ type DecompositionOptions struct {
 	SequentialExplicit bool
 }
 type DecompositionPreview struct {
-	ParentIssue int                        `json:"parent_issue"`
-	Children    []lease.DecompositionChild `json:"children"`
-	Uncovered   []int                      `json:"uncovered"`
-	state       *lease.IssueState
+	ParentIssue     int                            `json:"parent_issue"`
+	Children        []lease.DecompositionChild     `json:"children"`
+	Uncovered       []int                          `json:"uncovered"`
+	ExecutionWaves  [][]string                     `json:"execution_waves,omitempty"`
+	ChildScheduling []DecompositionChildScheduling `json:"child_scheduling,omitempty"`
+	state           *lease.IssueState
+}
+
+type DecompositionChildScheduling struct {
+	ChildID          string   `json:"child_id"`
+	HardDependencies []string `json:"hard_dependencies"`
+	SharedWritesWith []string `json:"shared_writes_with"`
+	WritesKnown      bool     `json:"writes_known"`
+	UnknownWith      []string `json:"unknown_with"`
 }
 
 // PrepareDecomposition reads only tracker and authoritative recorded artifacts.
@@ -969,10 +979,15 @@ func (e *Engine) PrepareDecomposition(ctx context.Context, root string, n int, s
 	if !lease.TaskApprovalCurrent(st, wu, cfg) {
 		return nil, fmt.Errorf("%w: approve parent first", lease.ErrApprovalRequired)
 	}
-	if st.Decomposition != nil {
-		return &DecompositionPreview{ParentIssue: n, Children: st.Decomposition.Children, Uncovered: st.Decomposition.Uncovered, state: st}, nil
-	}
 	preview := &DecompositionPreview{ParentIssue: n, state: st}
+	if st.Decomposition != nil {
+		preview.Children = st.Decomposition.Children
+		preview.Uncovered = st.Decomposition.Uncovered
+		if opts.DryRun {
+			return preview, populateDecompositionWaves(preview)
+		}
+		return preview, nil
+	}
 	var proposals []SplitChild
 	if splitRecommended(st) {
 		var body string
@@ -1043,7 +1058,62 @@ func (e *Engine) PrepareDecomposition(ctx context.Context, root string, n int, s
 		}
 		preview.Children = append(preview.Children, child)
 	}
+	if opts.DryRun {
+		return preview, populateDecompositionWaves(preview)
+	}
 	return preview, nil
+}
+
+func populateDecompositionWaves(preview *DecompositionPreview) error {
+	positions := make(map[string]int, len(preview.Children))
+	for i, child := range preview.Children {
+		id := child.WorkUnit.ID
+		if positions[id] != 0 {
+			return fmt.Errorf("cannot preview execution waves: duplicate child ID %q", id)
+		}
+		positions[id] = i + 1
+	}
+
+	items := make([]IssueSenseItem, len(preview.Children))
+	for i, child := range preview.Children {
+		item := &items[i]
+		item.IssueNumber = i + 1
+		item.ExpectedWrites = child.WorkUnit.ExpectedWrites
+		// Numeric WorkUnit prerequisites belong to the real issue namespace.
+		for _, dep := range child.Dependencies {
+			position := positions[dep]
+			if position == 0 {
+				return fmt.Errorf("cannot preview execution waves: child %q requires unknown child %q", child.WorkUnit.ID, dep)
+			}
+			item.DependsOn = append(item.DependsOn, position)
+		}
+	}
+
+	populateOverlaps(items)
+	waves, unscheduled := computeExecutionWaves(items)
+	childIDs := func(numbers []int) []string {
+		ids := make([]string, len(numbers))
+		for i, number := range numbers {
+			ids[i] = preview.Children[number-1].WorkUnit.ID
+		}
+		return ids
+	}
+	if len(unscheduled) > 0 {
+		return fmt.Errorf("cannot preview execution waves for children %q: dependency cycle", childIDs(unscheduled))
+	}
+	for _, wave := range waves {
+		preview.ExecutionWaves = append(preview.ExecutionWaves, childIDs(wave))
+	}
+	for i, item := range items {
+		preview.ChildScheduling = append(preview.ChildScheduling, DecompositionChildScheduling{
+			ChildID:          preview.Children[i].WorkUnit.ID,
+			HardDependencies: childIDs(item.DependsOn),
+			SharedWritesWith: childIDs(item.OverlapsWith),
+			WritesKnown:      item.WritesKnown,
+			UnknownWith:      childIDs(item.UnknownWith),
+		})
+	}
+	return nil
 }
 
 // Round-trip the public issue format before any writes. Proposal text cannot

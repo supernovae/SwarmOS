@@ -29,7 +29,7 @@ func TestBacklogWavesRespectDependenciesBeforeOverlap(t *testing.T) {
 		title := fmt.Sprintf("Change %d", i+1)
 		body := contract.FormatIssueMarkdown(&contract.WorkUnit{
 			Objective: "Update " + spec.path, Acceptance: []string{"The example works"},
-			Workflow: "feature", DependsOn: spec.deps,
+			Workflow: "feature", DependsOn: spec.deps, ExpectedWrites: contract.ExpectedWritePaths{spec.path},
 		})
 		issue, err := tr.CreateIssue(ctx, title, body, nil)
 		if err != nil || issue.Number != i+1 {

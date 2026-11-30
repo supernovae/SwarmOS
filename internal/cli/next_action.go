@@ -25,6 +25,7 @@ const (
 	ReasonChangesRequested        = "changes_requested"
 	ReasonPlanNoProgress          = "plan_no_progress"
 	ReasonPlanRetryRecovery       = "plan_retry_recovery"
+	ReasonRepairRecovery          = "repair_recovery"
 	ReasonNeedsApproval           = "needs_approval"
 	ReasonConflict                = "conflict"
 	// ReasonPreExistingFailures stops a run whose failing tests all fail at
@@ -158,6 +159,8 @@ func (c stopContext) classify(err error) *NextAction {
 		reason := ReasonChangesRequested
 		if errors.Is(err, workflow.ErrPlanRetryRecovery) {
 			reason = ReasonPlanRetryRecovery
+		} else if errors.Is(err, workflow.ErrRepairRecovery) {
+			reason = ReasonRepairRecovery
 		} else if recovery.Human {
 			reason = ReasonNeedsApproval
 		}
@@ -425,7 +428,7 @@ func needsHumanPlanDecision(st *lease.IssueState, wu *contract.WorkUnit, cfg *co
 
 // statusAction uses the same typed recovery classifications as execution.
 // Submitted state and approval blockers outrank advisory recorded readiness.
-func (c stopContext) statusAction(st *lease.IssueState, wu *contract.WorkUnit, cfg *contract.SwarmConfig, human *NextAction, readiness *validation.Readiness, owner, token string, now time.Time) *NextAction {
+func (c stopContext) statusAction(st *lease.IssueState, wu *contract.WorkUnit, cfg *contract.SwarmConfig, human *NextAction, readiness *validation.Readiness, owner, token string, now time.Time, pendingRepair *NextAction) *NextAction {
 	n := strconv.Itoa(c.number)
 	action := func(reason, op string, args ...string) *NextAction {
 		return &NextAction{Reason: reason, Argv: c.argv(false, "issue", append([]string{op, n}, args...)...)}
@@ -453,6 +456,9 @@ func (c stopContext) statusAction(st *lease.IssueState, wu *contract.WorkUnit, c
 			return action("plan_review_required", "work", "--phase", "plan")
 		}
 		return action("plan_review_required", "work")
+	}
+	if pendingRepair != nil {
+		return pendingRepair
 	}
 	if c.resource == "issue" && (c.opts == nil || !c.opts.Fork) && currentPartialImplementation(st) {
 		return action(ReasonPartialImplementation, "work", "--phase", "plan")

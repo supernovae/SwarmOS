@@ -59,6 +59,7 @@ type WorkOptions struct {
 	IssueContinuation        bool
 	RequestedPhase           string
 	RecoverPlanRetry         string
+	RecoverRepair            string
 	PlanCheckpoint           bool
 	ExpectedHead             string
 	CandidateHead            string
@@ -707,6 +708,12 @@ func (e *Engine) ExecuteWork(ctx context.Context, opts WorkOptions) (result *Wor
 	}
 	if scope != nil {
 		defer scope.Complete(&workErr)
+	}
+	if opts.RecoverRepair != "" {
+		return e.recoverRepair(ctx, opts)
+	}
+	if err := e.guardPendingRepair(ctx, opts); err != nil {
+		return nil, err
 	}
 	if opts.RecoverPlanRetry != "" {
 		return e.recoverPlanRetry(ctx, opts)

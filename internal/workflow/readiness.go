@@ -66,6 +66,11 @@ func (e *Engine) checkIssueReadiness(ctx context.Context, opts WorkOptions, cfg 
 // AcquireAfterPreflight binds scheduled and explicit issue work to the same
 // final approved candidate before the first coordination write.
 func (e *Engine) AcquireAfterPreflight(ctx context.Context, opts WorkOptions, pre *PreflightResult, owner, primaryAgent, phase string, duration time.Duration) (claimed *lease.IssueState, resultErr error) {
+	if !opts.ManualClaim {
+		if err := e.guardPendingRepair(ctx, opts); err != nil {
+			return nil, err
+		}
+	}
 	if pre.Readiness == nil {
 		return e.LeaseManager.Acquire(ctx, opts.IssueNumber, owner, primaryAgent, phase, duration, pre.Config.Lease.MaxRenewals)
 	}

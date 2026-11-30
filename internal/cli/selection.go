@@ -289,6 +289,10 @@ func pullNextReadyIssueResolved(ctx context.Context, cmd *cobra.Command, rootOpt
 			})
 			if err != nil {
 				lease.UnlockClaim(lock)
+				if errors.Is(err, workflow.ErrRepairRecovery) {
+					block(err, issue.Number, target.Repo, target.Path, target.Backend)
+					continue
+				}
 				var refusal *lease.ClaimBaseApprovalError
 				if errors.As(err, &refusal) {
 					block(err, issue.Number, target.Repo, target.Path, target.Backend)

@@ -39,7 +39,6 @@ type workRun struct {
 	testerResume                                 bool
 	runPlan                                      bool
 	rejectedPlan, rejectedTest, rejectedFindings string
-	rerun                                        string
 	repairLimit                                  int
 	outcomeFailed                                bool
 	repairReservationID                          string

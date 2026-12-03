@@ -1,1 +1,0 @@
-- Ship smaller agent guides, link skills to approved copies, and provide testers with a generated acceptance evidence template.

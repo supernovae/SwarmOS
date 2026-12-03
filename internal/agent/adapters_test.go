@@ -57,6 +57,36 @@ func TestAgentModelHelper(t *testing.T) {
 	os.Exit(25)
 }
 
+func TestAdapterDeliversActiveBundle(t *testing.T) {
+	const bundle = ".swarm/active/approved.md"
+	const task = "perform the fixture task"
+	for _, driver := range []string{"claude", "omp", "codex", "opencode", "dot", "grok"} {
+		for _, mode := range []string{"headless", "interactive"} {
+			t.Run(driver+"/"+mode, func(t *testing.T) {
+				adapter := &CLIAdapter{driver: driver, binary: driver}
+				_, args := adapter.BuildCommand(RunRequest{
+					SystemPrompt: bundle, TaskPrompt: task, Mode: mode,
+				})
+				switch driver {
+				case "claude":
+					if !slices.Contains(args, "--append-system-prompt-file") || !slices.Contains(args, bundle) || !slices.Contains(args, task) {
+						t.Fatal("Claude did not receive the active bundle and task")
+					}
+				case "omp":
+					if !slices.Contains(args, "--append-system-prompt") || !slices.Contains(args, bundle) || !slices.Contains(args, task) {
+						t.Fatal("omp did not receive the active bundle and task")
+					}
+				default:
+					want := "Read " + bundle + " and .swarm/active/WORKUNIT.md first.\n\n" + task
+					if !slices.Contains(args, want) {
+						t.Fatalf("%s did not receive the active bundle pointer and task", driver)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestConfiguredRunnerRejectsUnapprovedOrUnavailableSelections(t *testing.T) {
 	cfg := &contract.SwarmConfig{Execution: contract.ExecutionConfig{Mode: contract.ExecutionTrustedLocal}, Agents: map[string]contract.AgentConfig{
 		"claude": {Binary: os.Args[0], Roles: []string{"planner"}, Model: "approved-model"},

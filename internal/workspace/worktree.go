@@ -845,7 +845,7 @@ func CompileHarnessBundleWithCapabilitiesAtContext(ctx context.Context, worktree
 		}
 		guidance.skills = append(guidance.skills, manual)
 	}
-	rules, err := approvedMarkdownFiles(worktreePath, baseSHA, ".swarm/rules")
+	rules, err := approvedMarkdownFiles(ctx, worktreePath, baseSHA, ".swarm/rules")
 	if err != nil {
 		return err
 	}
@@ -858,7 +858,7 @@ func CompileHarnessBundleWithCapabilitiesAtContext(ctx context.Context, worktree
 			guidance.policy = append(guidance.policy, strings.TrimSpace(content))
 		}
 	}
-	skills, err := approvedMarkdownFiles(worktreePath, baseSHA, ".swarm/skills")
+	skills, err := approvedMarkdownFiles(ctx, worktreePath, baseSHA, ".swarm/skills")
 	if err != nil {
 		return err
 	}
@@ -914,16 +914,22 @@ func CompileHarnessBundleWithCapabilitiesAtContext(ctx context.Context, worktree
 
 // approvedMarkdownFiles lists Markdown files under dir in the approved base,
 // sorted by path. A directory missing from the base lists nothing.
-func approvedMarkdownFiles(worktreePath, baseSHA, dir string) ([]string, error) {
-	out, err := gitOutput(worktreePath, "ls-tree", "-r", "-z", "--name-only", baseSHA, "--", dir)
+func approvedMarkdownFiles(ctx context.Context, worktreePath, baseSHA, dir string) ([]string, error) {
+	out, err := gitOutputContext(ctx, worktreePath, "ls-tree", "-r", "-z", baseSHA, "--", dir)
 	if err != nil {
 		return nil, fmt.Errorf("list approved guidance in %s: %w", dir, err)
 	}
 	var files []string
-	for _, name := range strings.Split(out, "\x00") {
-		if strings.HasSuffix(strings.ToLower(name), ".md") {
-			files = append(files, name)
+	for _, record := range strings.Split(out, "\x00") {
+		metadata, name, ok := strings.Cut(record, "\t")
+		if !ok || (name != dir && !strings.HasSuffix(strings.ToLower(name), ".md")) {
+			continue
 		}
+		mode, _, _ := strings.Cut(metadata, " ")
+		if mode != "100644" && mode != "100755" {
+			return nil, fmt.Errorf("approved guidance %q must be a regular file", name)
+		}
+		files = append(files, name)
 	}
 	sort.Strings(files)
 	return files, nil
@@ -961,6 +967,11 @@ func compileHarnessBundle(worktreePath string, wu *contract.WorkUnit, wf *contra
 	archText, archSnapshot := renderArchitecture(archDoc)
 	if err := writeApprovedGuidance(active, guidance.skills, archDoc, archSnapshot); err != nil {
 		return err
+	}
+	if role == "tester" {
+		if err := active.WriteFile(guidanceDir+"/ACCEPTANCE_EVIDENCE.md", contract.AcceptanceEvidenceTemplate(wu.Acceptance), 0o644); err != nil {
+			return fmt.Errorf("write tester acceptance template: %w", err)
+		}
 	}
 	if rawJSON, err := json.MarshalIndent(wu, "", "  "); err == nil {
 		if err := active.WriteFile("workunit.json", rawJSON, 0o644); err != nil {

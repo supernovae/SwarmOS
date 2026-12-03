@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/supernovae/swarmos/internal/contract"
 )
 
 const (
-	AcceptanceEvidenceStart    = "<!-- swarm:acceptance-evidence:start -->"
-	AcceptanceEvidenceEnd      = "<!-- swarm:acceptance-evidence:end -->"
+	AcceptanceEvidenceStart    = contract.AcceptanceEvidenceStart
+	AcceptanceEvidenceEnd      = contract.AcceptanceEvidenceEnd
 	MaxAcceptanceEvidenceBytes = 64 * 1024
 	AcceptanceEvidenceKey      = "acceptance_evidence"
 )
@@ -25,14 +27,6 @@ type AcceptanceSnapshot struct {
 type AcceptanceWarning struct {
 	Index     int    `json:"index"`
 	Criterion string `json:"criterion"`
-	Reason    string `json:"reason"`
-}
-
-type acceptanceEntry struct {
-	Index     int    `json:"index"`
-	Criterion string `json:"criterion"`
-	Status    string `json:"status"`
-	Evidence  string `json:"evidence"`
 	Reason    string `json:"reason"`
 }
 
@@ -145,7 +139,7 @@ func AcceptanceEvidenceWarnings(criteria []string, snapshot AcceptanceSnapshot) 
 				continue
 			}
 			i := identity.Index - 1
-			var entry acceptanceEntry
+			var entry contract.AcceptanceEvidenceEntry
 			if seen[i] || json.Unmarshal(raw, &entry) != nil || strings.TrimSpace(entry.Criterion) != strings.TrimSpace(criteria[i]) || (entry.Status != "met" && entry.Status != "unmet") || (entry.Status == "met" && strings.TrimSpace(entry.Evidence) == "") {
 				reasons[i] = "malformed"
 			} else if entry.Status == "unmet" {
@@ -226,7 +220,7 @@ func AssessAcceptance(criteria []string, snapshot AcceptanceSnapshot) Acceptance
 	} else {
 		seen := map[int]bool{}
 		for _, raw := range m.Criteria {
-			var e acceptanceEntry
+			var e contract.AcceptanceEvidenceEntry
 			if json.Unmarshal(raw, &e) != nil || e.Index < 1 || e.Index > len(criteria) {
 				malformed = true
 				continue
@@ -283,7 +277,7 @@ func AssessAcceptance(criteria []string, snapshot AcceptanceSnapshot) Acceptance
 		var b strings.Builder
 		m, _ := decodeAcceptance(snapshot.Block)
 		for _, raw := range m.Criteria {
-			var e acceptanceEntry
+			var e contract.AcceptanceEvidenceEntry
 			if json.Unmarshal(raw, &e) == nil && e.Status == "unmet" {
 				fmt.Fprintf(&b, "%d. %s\nEvidence: %s\nReason: %s\n", e.Index, e.Criterion, e.Evidence, e.Reason)
 			}
@@ -385,9 +379,9 @@ func AcceptanceGaps(criteria []string, snapshot AcceptanceSnapshot) ([]Acceptanc
 		}
 	}
 	m, _ := decodeAcceptance(snapshot.Block)
-	entries := map[int]acceptanceEntry{}
+	entries := map[int]contract.AcceptanceEvidenceEntry{}
 	for _, raw := range m.Criteria {
-		var e acceptanceEntry
+		var e contract.AcceptanceEvidenceEntry
 		_ = json.Unmarshal(raw, &e)
 		entries[e.Index] = e
 	}

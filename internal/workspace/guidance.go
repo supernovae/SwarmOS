@@ -193,7 +193,7 @@ func renderSkillGuidance(skills []guidanceSkill, role, workflow string) string {
 	sb.WriteString("These skills come from the approved base. Skills selected for this role and workflow are inlined below; read any other skill from its approved copy under `.swarm/active/` when your task needs it.\n\n")
 	var selected []guidanceSkill
 	for _, s := range skills {
-		entry := "- `" + s.path + "`: " + boundedLine(s.title, guidanceSummaryLimit)
+		entry := "- `.swarm/active/" + s.copyPath() + "`: " + boundedLine(s.title, guidanceSummaryLimit)
 		if s.description != "" {
 			entry += " — " + boundedLine(s.description, guidanceSummaryLimit)
 		}
@@ -202,8 +202,6 @@ func renderSkillGuidance(skills []guidanceSkill, role, workflow string) string {
 			if s.body != "" {
 				selected = append(selected, s)
 			}
-		} else {
-			entry += " (approved copy: `.swarm/active/" + s.copyPath() + "`)"
 		}
 		sb.WriteString(entry + "\n")
 	}

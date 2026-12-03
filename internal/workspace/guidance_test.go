@@ -108,8 +108,8 @@ func TestSkillTitlesAndIndex(t *testing.T) {
 		t.Fatal("index is not deterministic")
 	}
 	for _, s := range skills {
-		if strings.Count(text, "`"+s.path+"`") != 1 {
-			t.Fatalf("index must name %s once:\n%s", s.path, text)
+		if strings.Count(text, "`.swarm/active/"+s.copyPath()+"`") != 1 || strings.Contains(text, "`"+s.path+"`") {
+			t.Fatalf("index must name only the approved copy of %s:\n%s", s.path, text)
 		}
 	}
 	if !strings.Contains(text, "beta-body") || strings.Contains(text, "alpha-body") || strings.Contains(text, "untitled-body") {

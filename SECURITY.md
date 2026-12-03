@@ -132,7 +132,7 @@ These are current boundaries of the implementation, tracked as future hardening:
 
 ## Regression coverage
 
-Security fixes ship with adversarial regression tests that fail against the vulnerable behavior: symlink and path-substitution escapes in state, scaffold, and artifact writes; forged or stale approvals; contributor-supplied review artifacts; fork comment forgery and polling amplification; stale-claim publication; candidate edits to validation policy; and credential exposure through process arguments. Contributors should follow the [security invariants in AGENTS.md](AGENTS.md#5-security-invariants-do-not-regress) so changes keep these protections in place.
+Security fixes ship with adversarial regression tests that fail against the vulnerable behavior: symlink and path-substitution escapes in state, scaffold, and artifact writes; forged or stale approvals; contributor-supplied review artifacts; fork comment forgery and polling amplification; stale-claim publication; candidate edits to validation policy; and credential exposure through process arguments. Use the trust boundaries described in this guide when reviewing changes to those paths.
 
 ## Operational guidance
 

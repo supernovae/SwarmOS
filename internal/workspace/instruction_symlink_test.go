@@ -226,7 +226,8 @@ func TestPRWorktreeInstructionSymlinkPair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Count(string(text), ActiveMarkerStart) != 1 || !strings.Contains(string(text), "swarm pr work 32") {
+	if strings.Count(string(text), ActiveMarkerStart) != 1 ||
+		!strings.Contains(string(text), "swarm pr status 32") || !strings.Contains(string(text), "`developer`") {
 		t.Fatalf("PR pointer blocks in linked CLAUDE.md:\n%s", text)
 	}
 	// Reopening the PR worktree accepts the pointer; cleanup restores the bytes.

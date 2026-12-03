@@ -1,0 +1,229 @@
+{
+  "cases": {
+    "implementation": "898493e3ffea628c43e0f881b20156996c8d08a8^",
+    "roadmap": "99ef8b65f40b3933ea2e36544a39cc04401c613b^"
+  },
+  "fixtures": {
+    "implementation/A": {
+      "commit": "d1e65c1d0ea93d0bc19063e0313a935f253e5e64",
+      "text": {
+        ".claude/commands/swarm-implement.md": 1820,
+        ".claude/commands/swarm-onboard.md": 6839,
+        ".claude/commands/swarm-plan.md": 2094,
+        ".claude/commands/swarm-project-plan.md": 3705,
+        ".claude/commands/swarm-review.md": 3886,
+        ".claude/commands/swarm-validate.md": 2122,
+        ".opencode/commands/swarm-implement.md": 1820,
+        ".opencode/commands/swarm-onboard.md": 6839,
+        ".opencode/commands/swarm-plan.md": 2094,
+        ".opencode/commands/swarm-project-plan.md": 3705,
+        ".opencode/commands/swarm-review.md": 3886,
+        ".opencode/commands/swarm-validate.md": 2122,
+        ".swarm/SKILLS.md": 5639,
+        ".swarm/architecture.md": 2629,
+        ".swarm/conventions.md": 175,
+        ".swarm/goals.md": 831,
+        ".swarm/project.md": 118,
+        ".swarm/prompts/developer.md": 5303,
+        ".swarm/prompts/planner.md": 9704,
+        ".swarm/prompts/reviewer.md": 5279,
+        ".swarm/prompts/tester.md": 3891,
+        ".swarm/prompts/variants/planner.compact.md": 154,
+        ".swarm/prompts/variants/planner.detailed.md": 151,
+        ".swarm/prompts/variants/planner.investigation.md": 146,
+        ".swarm/prompts/variants/planner.sensitive.md": 147,
+        ".swarm/prompts/variants/planner.urgent.md": 121,
+        ".swarm/prompts/variants/reviewer.compact.md": 154,
+        ".swarm/prompts/variants/reviewer.detailed.md": 151,
+        ".swarm/prompts/variants/reviewer.investigation.md": 146,
+        ".swarm/prompts/variants/reviewer.sensitive.md": 147,
+        ".swarm/prompts/variants/reviewer.urgent.md": 121,
+        ".swarm/rules/default.md": 809,
+        ".swarm/rules/documentation.md": 781,
+        ".swarm/rules/lessons.md": 344,
+        ".swarm/rules/security.md": 3039,
+        ".swarm/skills/triage-and-plan.md": 6524,
+        "AGENTS.md": 16061,
+        "internal/harness/templates/swarm/AGENTS.md": 1181
+      }
+    },
+    "implementation/B": {
+      "commit": "91cb563df06190a93125d908e8560db76e7661e0",
+      "text": {
+        "AGENTS.md": 571
+      }
+    },
+    "implementation/C": {
+      "commit": "34b695aa9ac0647e8d6d9c154c7bd9315a7e4f43",
+      "text": {
+        "AGENTS.md": 90
+      }
+    },
+    "roadmap/A": {
+      "commit": "7dd613919f816b6212bcfb6fcbb05c5f7b882232",
+      "text": {
+        ".claude/commands/swarm-implement.md": 1820,
+        ".claude/commands/swarm-onboard.md": 6839,
+        ".claude/commands/swarm-plan.md": 2094,
+        ".claude/commands/swarm-project-plan.md": 3705,
+        ".claude/commands/swarm-review.md": 3886,
+        ".claude/commands/swarm-validate.md": 2122,
+        ".opencode/commands/swarm-implement.md": 1820,
+        ".opencode/commands/swarm-onboard.md": 6839,
+        ".opencode/commands/swarm-plan.md": 2094,
+        ".opencode/commands/swarm-project-plan.md": 3705,
+        ".opencode/commands/swarm-review.md": 3886,
+        ".opencode/commands/swarm-validate.md": 2122,
+        ".swarm/SKILLS.md": 5639,
+        ".swarm/architecture.md": 2629,
+        ".swarm/conventions.md": 175,
+        ".swarm/goals.md": 831,
+        ".swarm/project.md": 118,
+        ".swarm/prompts/developer.md": 5303,
+        ".swarm/prompts/planner.md": 9704,
+        ".swarm/prompts/reviewer.md": 5279,
+        ".swarm/prompts/tester.md": 3891,
+        ".swarm/prompts/variants/planner.compact.md": 154,
+        ".swarm/prompts/variants/planner.detailed.md": 151,
+        ".swarm/prompts/variants/planner.investigation.md": 146,
+        ".swarm/prompts/variants/planner.sensitive.md": 147,
+        ".swarm/prompts/variants/planner.urgent.md": 121,
+        ".swarm/prompts/variants/reviewer.compact.md": 154,
+        ".swarm/prompts/variants/reviewer.detailed.md": 151,
+        ".swarm/prompts/variants/reviewer.investigation.md": 146,
+        ".swarm/prompts/variants/reviewer.sensitive.md": 147,
+        ".swarm/prompts/variants/reviewer.urgent.md": 121,
+        ".swarm/rules/default.md": 809,
+        ".swarm/rules/documentation.md": 781,
+        ".swarm/rules/lessons.md": 344,
+        ".swarm/rules/security.md": 3039,
+        ".swarm/skills/triage-and-plan.md": 6524,
+        "AGENTS.md": 14999,
+        "internal/harness/templates/swarm/AGENTS.md": 1181
+      }
+    },
+    "roadmap/B": {
+      "commit": "4b535c29c2364ee392a5fbfdb8cd203d47a0a5a8",
+      "text": {
+        "AGENTS.md": 571
+      }
+    },
+    "roadmap/C": {
+      "commit": "17b2f055ec49bc3b4dca5218a35f6f9370f014c7",
+      "text": {
+        "AGENTS.md": 90
+      }
+    }
+  },
+  "order": [
+    [
+      "roadmap",
+      "B",
+      2
+    ],
+    [
+      "implementation",
+      "A",
+      2
+    ],
+    [
+      "roadmap",
+      "B",
+      1
+    ],
+    [
+      "implementation",
+      "A",
+      1
+    ],
+    [
+      "roadmap",
+      "C",
+      3
+    ],
+    [
+      "implementation",
+      "C",
+      2
+    ],
+    [
+      "roadmap",
+      "B",
+      3
+    ],
+    [
+      "implementation",
+      "B",
+      3
+    ],
+    [
+      "roadmap",
+      "A",
+      2
+    ],
+    [
+      "implementation",
+      "A",
+      3
+    ],
+    [
+      "implementation",
+      "C",
+      3
+    ],
+    [
+      "implementation",
+      "B",
+      2
+    ],
+    [
+      "roadmap",
+      "A",
+      1
+    ],
+    [
+      "roadmap",
+      "C",
+      1
+    ],
+    [
+      "implementation",
+      "B",
+      1
+    ],
+    [
+      "roadmap",
+      "A",
+      3
+    ],
+    [
+      "roadmap",
+      "C",
+      2
+    ],
+    [
+      "implementation",
+      "C",
+      1
+    ]
+  ],
+  "probes": {
+    "decomposition_waves_test.go": "e519fefe1650f2e2e9540f7396a3b2944cfb943bb73069c21ea305079c21b060",
+    "issue_decomposition_waves_test.go": "6cda8ff8ae3191ded5e85ebe62e0da7f29e2a4eb0f96f9397b599bd478c591d2"
+  },
+  "runner": {
+    "bundle/main.go": "40177a26b3e1c95658593030985604da7a1278b51f29fd32c717672eec668373",
+    "claims.md": "f307ab32dbc8023a3d41c6613ef136c2f7eeaa3b6320623d917ed013ea7cbfd0",
+    "domain.md": "60548e219559b0c89cf382378336c7550ef14f4c12ad43bb3636bf1e3a568c59",
+    "evaluate.py": "5c28b48232f3084b0ace1b3811eb00fcaab22aefc826220ef736cac6209f58ad",
+    "implementation.txt": "a6f926180b088a56b3b663b6b87929ae329a0bc2ff2c1a75303092bdb9128659",
+    "inventory.py": "fcf65174a4f68365ff3d62b6872ec22b021d7fb703a1088c036ea1225a7209bc",
+    "inventory.tsv": "e790a7b1170565f1d6274b6b993b4f65eb6234689a87fa3a03c00431789e2205",
+    "minimal.md": "70bd87148f5d4e82ac4f268b98a29df7b394389c30562c4941726c0ba2d04a88",
+    "reference-roadmap.md": "1b0a64fe37981698189bba840ca3debcb936e7ba1ffcc4ab45ca383b95d0984a",
+    "registration.md": "722714f480e735374602432a89a41deabe0235f596387cb5044b75d90b17b1be",
+    "roadmap.txt": "40abe5604fa97baac2504db1af248caae46a5a6ebcfd1b6e35eea7a2bff1405e"
+  },
+  "seed": 620632,
+  "source": "851c5a224a4970f45f0a528b5d634dc2905ae86e"
+}

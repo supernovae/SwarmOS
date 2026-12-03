@@ -103,13 +103,24 @@ func (a *CLIAdapter) Provenance(role string, readOnly bool) contract.RoleAttesta
 	}
 }
 
-func (a *CLIAdapter) BuildCommand(req RunRequest) (string, []string) {
-	sysFile := req.SystemPrompt
-	if sysFile == "" {
-		sysFile = ".swarm/active/SYSTEM_PROMPT.md"
+func (req RunRequest) systemPromptPath() string {
+	if req.SystemPrompt == "" {
+		return ".swarm/active/SYSTEM_PROMPT.md"
 	}
+	return req.SystemPrompt
+}
+
+func (req RunRequest) taskWithBundle() string {
+	return fmt.Sprintf("Read %s and .swarm/active/WORKUNIT.md first.\n\n%s", req.systemPromptPath(), req.TaskPrompt)
+}
+
+func (a *CLIAdapter) BuildCommand(req RunRequest) (string, []string) {
+	sysFile := req.systemPromptPath()
 	headless := strings.EqualFold(req.Mode, "headless") || req.Mode == ""
-	combinedPrompt := fmt.Sprintf("Read %s and .swarm/active/WORKUNIT.md first.\n\n%s", sysFile, req.TaskPrompt)
+	taskPrompt := req.TaskPrompt
+	if headless || req.SystemPrompt != "" {
+		taskPrompt = req.taskWithBundle()
+	}
 
 	var args []string
 	switch a.driver {
@@ -127,24 +138,24 @@ func (a *CLIAdapter) BuildCommand(req RunRequest) (string, []string) {
 		}
 	case "codex", "dot":
 		if headless {
-			args = []string{"exec", combinedPrompt}
+			args = []string{"exec", taskPrompt}
 		} else {
-			args = []string{req.TaskPrompt}
+			args = []string{taskPrompt}
 		}
 	case "grok":
 		if headless {
-			args = []string{"-p", combinedPrompt}
+			args = []string{"-p", taskPrompt}
 		} else {
-			args = []string{req.TaskPrompt}
+			args = []string{taskPrompt}
 		}
 	case "opencode":
 		if headless {
-			args = []string{"run", "--standalone", combinedPrompt}
+			args = []string{"run", "--standalone", taskPrompt}
 		} else {
-			args = []string{"mini", "--standalone", "--prompt", req.TaskPrompt}
+			args = []string{"mini", "--standalone", "--prompt", taskPrompt}
 		}
 	default:
-		args = []string{combinedPrompt}
+		args = []string{req.taskWithBundle()}
 	}
 	if req.Model != "" {
 		switch a.driver {

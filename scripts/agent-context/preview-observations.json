@@ -1,0 +1,83 @@
+[
+  {
+    "arm": "A",
+    "replicate": 3,
+    "first_preview": {
+      "tracker_unchanged": true,
+      "json_waves_match": true,
+      "markdown_waves_match_json": true
+    }
+  },
+  {
+    "arm": "B",
+    "replicate": 2,
+    "first_preview": {
+      "tracker_unchanged": true,
+      "json_waves_match": true,
+      "markdown_waves_match_json": true
+    }
+  },
+  {
+    "arm": "B",
+    "replicate": 1,
+    "first_preview": {
+      "tracker_unchanged": true,
+      "json_waves_match": true,
+      "markdown_waves_match_json": true
+    }
+  },
+  {
+    "arm": "A",
+    "replicate": 1,
+    "first_preview": {
+      "tracker_unchanged": true,
+      "json_waves_match": true,
+      "markdown_waves_match_json": true
+    }
+  },
+  {
+    "arm": "C",
+    "replicate": 2,
+    "first_preview": {
+      "tracker_unchanged": true,
+      "json_waves_match": true,
+      "markdown_waves_match_json": true
+    }
+  },
+  {
+    "arm": "A",
+    "replicate": 2,
+    "first_preview": {
+      "tracker_unchanged": true,
+      "json_waves_match": true,
+      "markdown_waves_match_json": true
+    }
+  },
+  {
+    "arm": "B",
+    "replicate": 3,
+    "first_preview": {
+      "tracker_unchanged": true,
+      "json_waves_match": true,
+      "markdown_waves_match_json": true
+    }
+  },
+  {
+    "arm": "C",
+    "replicate": 3,
+    "first_preview": {
+      "tracker_unchanged": true,
+      "json_waves_match": true,
+      "markdown_waves_match_json": true
+    }
+  },
+  {
+    "arm": "C",
+    "replicate": 1,
+    "first_preview": {
+      "tracker_unchanged": true,
+      "json_waves_match": true,
+      "markdown_waves_match_json": true
+    }
+  }
+]

@@ -32,8 +32,8 @@ swarm repo doctor
 | Path | Role |
 | :--- | :--- |
 | `.swarm/config.yaml` | Default agent, `plan_mode` (`auto\|agent\|interactive`), plan review gate, lease TTL/renewal limits, role routing, collaborator allowlists, and allowed agent harnesses. |
-| `.swarm/goals.md`, `SKILLS.md`, `rules/`, `skills/` | Project mission, safety invariants, and rules compiled into `SYSTEM_PROMPT.md`; the `swarm` command manual and skills are indexed there with approved copies under `.swarm/active/guidance/`, inlined only when a skill's front matter selects the role. |
-| `.swarm/project.md`, `architecture.md`, `conventions.md` | Project context, build/test commands, and conventions compiled into agent prompts. |
+| `.swarm/goals.md`, `rules/`, `skills/` | Optional project goals, rules, and task-specific skills. |
+| `.swarm/project.md`, `architecture.md`, `conventions.md` | Space for project-specific context. Configure build and test commands in the required checks. |
 | `.swarm/workflows/{feature,bugfix,refactor}.yaml` | Role prompt recipes for feature delivery, bug fixes, and refactors. |
 | `.swarm/prompts/{planner,reviewer,developer,tester}.md` | Role contracts defining what each phase reads and produces. |
 | `.swarm/contracts/{workunit,artifact}.schema.json` | JSON Schemas (Draft 2020-12) for validating issues and artifacts. |
@@ -118,6 +118,24 @@ Native Codex and harness-tools Bubblewrap interactive sessions count cumulative 
 Run `swarm repo doctor` to see each role's budgets for your local configuration. Actual runs load policy from the approved base commit; editing a candidate checkout cannot change it. Coordinator limits can shorten these budgets. Required-check deadlines and individual tool-call deadlines remain separate.
 
 SwarmOS warns once shortly before a deadline, naming the role and remaining time. The warning lead is two minutes, or ten percent of the budget when shorter. Interactive warnings appear in the terminal. For manual recovery after a timeout, see [Recovering from an Interrupted Run](developer.md#recovering-from-an-interrupted-run).
+
+### Give each role the guidance it needs
+
+Put repeatable checks in `.swarm/validation/required-checks.yaml`. Use project guidance for facts and decisions that help an agent choose the right approach, such as where an implementation lives or how to tell whether two tasks have a real dependency.
+
+To supply a skill, commit a Markdown file under `.swarm/skills/`. Keep the reusable body focused and use a short `description` so other roles can decide whether to open it. Add selectors when a role and workflow need the body at launch.
+
+```yaml
+---
+description: Verify the API compatibility fixtures.
+roles: [tester]
+workflows: [feature]
+---
+```
+
+SwarmOS includes the body when the selectors match and otherwise links to an on-demand copy. Both come from the WorkUnit's approved commit. The active pointer in `AGENTS.md` or `CLAUDE.md` leads to that bundle and is removed before checkpointing. Your team's own instructions stay in place. Tester bundles also include a starter acceptance block populated from the approved WorkUnit.
+
+Run `swarm repo init --dry-run` to review updates to built-in prompts. Existing customized files remain available for review and merge.
 
 ### Shared defaults and personal choices
 

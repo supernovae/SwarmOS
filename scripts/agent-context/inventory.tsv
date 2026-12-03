@@ -1,0 +1,128 @@
+path	bytes	mode	surface
+.claude/commands/swarm-implement.md	1820	100644	interactive harness
+.claude/commands/swarm-onboard.md	6839	100644	interactive harness
+.claude/commands/swarm-plan.md	2094	100644	interactive harness
+.claude/commands/swarm-project-plan.md	3705	100644	interactive harness
+.claude/commands/swarm-review.md	3886	100644	interactive harness
+.claude/commands/swarm-validate.md	2122	100644	interactive harness
+.github/ISSUE_TEMPLATE/config.yml	223	100644	structured GitHub policy and intake
+.github/ISSUE_TEMPLATE/swarm-bugfix.yml	2544	100644	structured GitHub policy and intake
+.github/ISSUE_TEMPLATE/swarm-community.yml	807	100644	structured GitHub policy and intake
+.github/ISSUE_TEMPLATE/swarm-feature.yml	2470	100644	structured GitHub policy and intake
+.github/ISSUE_TEMPLATE/swarm-refactor.yml	2376	100644	structured GitHub policy and intake
+.github/ISSUE_TEMPLATE/swarm-workunit.yml	1988	100644	structured GitHub policy and intake
+.github/actionlint.yaml	169	100644	structured GitHub policy and intake
+.github/dependabot.yml	794	100644	structured GitHub policy and intake
+.github/workflows/full-validation.yml	4080	100644	structured GitHub policy and intake
+.github/workflows/release.yml	8134	100644	structured GitHub policy and intake
+.github/workflows/security.yml	2429	100644	structured GitHub policy and intake
+.github/workflows/swarm-fork-coordinator.yml	4646	100644	structured GitHub policy and intake
+.github/workflows/swarm-validate.yml	8353	100644	structured GitHub policy and intake
+.opencode/commands/swarm-implement.md	1820	100644	interactive harness
+.opencode/commands/swarm-onboard.md	6839	100644	interactive harness
+.opencode/commands/swarm-plan.md	2094	100644	interactive harness
+.opencode/commands/swarm-project-plan.md	3705	100644	interactive harness
+.opencode/commands/swarm-review.md	3886	100644	interactive harness
+.opencode/commands/swarm-validate.md	2122	100644	interactive harness
+.swarm/SKILLS.md	5639	100644	approved role guidance
+.swarm/architecture.md	2629	100644	approved role guidance
+.swarm/config.yaml	1846	100644	structured policy
+.swarm/contracts/artifact.schema.json	1175	100644	structured policy
+.swarm/contracts/workunit.schema.json	1950	100644	structured policy
+.swarm/conventions.md	175	100644	approved role guidance
+.swarm/goals.md	831	100644	approved role guidance
+.swarm/project.md	118	100644	approved role guidance
+.swarm/prompts/developer.md	5303	100644	approved role guidance
+.swarm/prompts/planner.md	9704	100644	approved role guidance
+.swarm/prompts/reviewer.md	5279	100644	approved role guidance
+.swarm/prompts/tester.md	3891	100644	approved role guidance
+.swarm/prompts/variants/planner.compact.md	154	100644	approved role guidance
+.swarm/prompts/variants/planner.detailed.md	151	100644	approved role guidance
+.swarm/prompts/variants/planner.investigation.md	146	100644	approved role guidance
+.swarm/prompts/variants/planner.sensitive.md	147	100644	approved role guidance
+.swarm/prompts/variants/planner.urgent.md	121	100644	approved role guidance
+.swarm/prompts/variants/reviewer.compact.md	154	100644	approved role guidance
+.swarm/prompts/variants/reviewer.detailed.md	151	100644	approved role guidance
+.swarm/prompts/variants/reviewer.investigation.md	146	100644	approved role guidance
+.swarm/prompts/variants/reviewer.sensitive.md	147	100644	approved role guidance
+.swarm/prompts/variants/reviewer.urgent.md	121	100644	approved role guidance
+.swarm/rules/default.md	809	100644	approved role guidance
+.swarm/rules/documentation.md	781	100644	approved role guidance
+.swarm/rules/lessons.md	344	100644	approved role guidance
+.swarm/rules/security.md	3039	100644	approved role guidance
+.swarm/skills/triage-and-plan.md	6524	100644	approved role guidance
+.swarm/validation/required-checks.yaml	4317	100644	structured policy
+.swarm/workflows/bugfix.yaml	533	100644	structured policy
+.swarm/workflows/feature.yaml	561	100644	structured policy
+.swarm/workflows/refactor.yaml	545	100644	structured policy
+AGENTS.md	14999	100644	automatically discoverable
+CHANGELOG.md	66606	100644	release notes
+LICENSE	1067	100644	human reference
+README.md	30427	100644	human reference
+ROADMAP.md	2418	100644	human reference
+SECURITY.md	36071	100644	human reference
+docs/ADMIN_GUIDE.md	29118	100644	human reference
+docs/ARCHITECTURE.md	15303	100644	human reference
+docs/GITHUB.md	28086	100644	human reference
+docs/WORKFLOWS.md	42143	100644	human reference
+docs/backlog.md	14911	100644	human reference
+docs/developer.md	102078	100644	human reference
+docs/fork-mode.md	24240	100644	human reference
+docs/grokbot.md	10065	100644	human reference
+docs/harness/README.md	10507	100644	human reference
+docs/harness/claude.md	7866	100644	human reference
+docs/harness/codex.md	10074	100644	human reference
+docs/harness/omp.md	6604	100644	human reference
+docs/harness/opencode.md	7830	100644	human reference
+docs/human-led.md	4674	100644	human reference
+docs/native-qualification.md	5825	100644	human reference
+docs/openai-dot.md	9412	100644	human reference
+docs/project.md	56419	100644	human reference
+docs/research-brief/REPORT.md	2183	100644	human reference
+docs/research-brief/ROADMAP.md	1597	100644	human reference
+internal/agent/testdata/telemetry/README.md	1389	100644	fixture reference
+internal/agent/testdata/telemetry/sessions/claude-2.1.311/SOURCE.md	583	100644	fixture reference
+internal/agent/testdata/telemetry/sessions/codex-0.164.0/SOURCE.md	630	100644	fixture reference
+internal/agent/testdata/telemetry/sessions/omp-18.12.6/SOURCE.md	792	100644	fixture reference
+internal/agent/testdata/telemetry/sessions/opencode-2.1.2/SOURCE.md	691	100644	fixture reference
+internal/fork/testdata/releasedv080/LICENSE	1067	100644	fixture reference
+internal/fork/testdata/releasedv080/README.md	1945	100644	fixture reference
+internal/harness/templates/commands/swarm-implement.md	1820	100644	downstream scaffold
+internal/harness/templates/commands/swarm-onboard.md	6839	100644	downstream scaffold
+internal/harness/templates/commands/swarm-plan.md	2094	100644	downstream scaffold
+internal/harness/templates/commands/swarm-project-plan.md	3705	100644	downstream scaffold
+internal/harness/templates/commands/swarm-review.md	3886	100644	downstream scaffold
+internal/harness/templates/commands/swarm-validate.md	2122	100644	downstream scaffold
+internal/harness/templates/github/ISSUE_TEMPLATE/swarm-bugfix.yml	2544	100644	downstream scaffold
+internal/harness/templates/github/ISSUE_TEMPLATE/swarm-community.yml	807	100644	downstream scaffold
+internal/harness/templates/github/ISSUE_TEMPLATE/swarm-feature.yml	2470	100644	downstream scaffold
+internal/harness/templates/github/ISSUE_TEMPLATE/swarm-refactor.yml	2376	100644	downstream scaffold
+internal/harness/templates/github/ISSUE_TEMPLATE/swarm-workunit.yml	1988	100644	downstream scaffold
+internal/harness/templates/github/workflows/swarm-archive.yml	2205	100644	downstream scaffold
+internal/harness/templates/github/workflows/swarm-fork-coordinator.yml	4946	100644	downstream scaffold
+internal/harness/templates/github/workflows/swarm-validate.yml	5658	100644	downstream scaffold
+internal/harness/templates/swarm/AGENTS.md	1181	100644	downstream scaffold
+internal/harness/templates/swarm/SKILLS.md	5639	100644	downstream scaffold
+internal/harness/templates/swarm/config.yaml	2478	100644	downstream scaffold
+internal/harness/templates/swarm/goals.md	1163	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/developer.md	5303	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/planner.md	9704	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/reviewer.md	5279	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/tester.md	3891	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/variants/planner.compact.md	154	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/variants/planner.detailed.md	151	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/variants/planner.investigation.md	146	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/variants/planner.sensitive.md	147	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/variants/planner.urgent.md	121	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/variants/reviewer.compact.md	154	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/variants/reviewer.detailed.md	151	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/variants/reviewer.investigation.md	146	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/variants/reviewer.sensitive.md	147	100644	downstream scaffold
+internal/harness/templates/swarm/prompts/variants/reviewer.urgent.md	121	100644	downstream scaffold
+internal/harness/templates/swarm/rules/default.md	809	100644	downstream scaffold
+internal/harness/templates/swarm/rules/lessons.md	344	100644	downstream scaffold
+internal/harness/templates/swarm/skills/triage-and-plan.md	6524	100644	downstream scaffold
+internal/harness/templates/swarm/workflows/bugfix.yaml	533	100644	downstream scaffold
+internal/harness/templates/swarm/workflows/feature.yaml	561	100644	downstream scaffold
+internal/harness/templates/swarm/workflows/refactor.yaml	545	100644	downstream scaffold
+todo.md	6433	100644	human reference

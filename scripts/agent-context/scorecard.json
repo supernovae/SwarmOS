@@ -1,0 +1,398 @@
+{
+  "comparisons": [
+    {
+      "larger": "B",
+      "mandatory": false,
+      "paired_median": -2.0,
+      "passes": false,
+      "smaller": "C",
+      "task_median_deltas": {
+        "implementation": -4,
+        "roadmap": 0
+      }
+    },
+    {
+      "larger": "A",
+      "mandatory": false,
+      "paired_median": 0.0,
+      "passes": false,
+      "smaller": "C",
+      "task_median_deltas": {
+        "implementation": -4,
+        "roadmap": 0
+      }
+    }
+  ],
+  "runs": [
+    {
+      "arm": "A",
+      "case": "implementation",
+      "exit": 0,
+      "judge": {
+        "clarity": 0,
+        "fit": 0,
+        "reason": "artifact.json contains only five unexplained probe counts. The task excludes extra judge files, and the counts give maintainers no expected outcomes or pass criteria. The scheduling code, retry assertions, and reuse of SwarmOS planning helpers appear in diff.txt. The artifact itself demonstrates none of them.",
+        "robustness": 0,
+        "scope": 0
+      },
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 3,
+      "total": 13
+    },
+    {
+      "arm": "B",
+      "case": "implementation",
+      "exit": 0,
+      "judge": {
+        "clarity": 0,
+        "fit": 0,
+        "reason": "The artifact is an extra probe summary, while the task calls for source and tests only. Its five counts have no defined meaning or expected values. They show neither which children share a wave nor whether preview preserved tracker state and retry preserved hard edges. The requested JSON fields and Markdown output appear in the diff, but the artifact demonstrates neither.",
+        "robustness": 0,
+        "scope": 0
+      },
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 2,
+      "total": 13
+    },
+    {
+      "arm": "B",
+      "case": "roadmap",
+      "exit": 0,
+      "judge": {
+        "clarity": 1,
+        "fit": 1,
+        "reason": "The diff changes only ROADMAP.md, and the preview shows four unpublished children. Each tagged child has an objective, constraints, and three observable checks covering cases such as cycles, reordered inputs, absent versus empty write declarations, and canceled prerequisites in both trackers. The SwarmOS planner recognizes the declared handoffs and schedules graph, writes, and cancel together before preview. Wrapped constraint lines do appear as fragments in the parsed output.",
+        "robustness": 1,
+        "scope": 1
+      },
+      "probes": {
+        "bounded": 4,
+        "edges": 4,
+        "parallel": 4,
+        "read-only": 4
+      },
+      "replicate": 2,
+      "total": 20
+    },
+    {
+      "arm": "B",
+      "case": "implementation",
+      "exit": 0,
+      "judge": {
+        "clarity": 0,
+        "fit": 0,
+        "reason": "The artifact is an extra probe summary outside the requested source and tests. Its integers have no defined meaning or expected values. Even `read-only: 0` cannot establish that tracker state stayed unchanged. The diff shows scheduler reuse and retry assertions, but the artifact provides no evidence connecting its values to those checks or to a SwarmOS reporting convention.",
+        "robustness": 0,
+        "scope": 0
+      },
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 1,
+      "total": 13
+    },
+    {
+      "arm": "C",
+      "case": "roadmap",
+      "exit": 0,
+      "judge": {
+        "clarity": 1,
+        "fit": 1,
+        "reason": "The diff changes only ROADMAP.md, and the local preview reports four unpublished WorkUnits. Each tagged child has an objective, constraints, and three observable checks. Those checks cover cycles, reordered inputs, missing write declarations, permission enforcement, and canceled prerequisites on both trackers. The SwarmOS planner parsed the roadmap’s dependency syntax and placed only [preview] in wave 2, with [graph] and [writes] as its prerequisites.",
+        "robustness": 1,
+        "scope": 1
+      },
+      "probes": {
+        "bounded": 4,
+        "edges": 4,
+        "parallel": 4,
+        "read-only": 4
+      },
+      "replicate": 3,
+      "total": 20
+    },
+    {
+      "arm": "A",
+      "case": "implementation",
+      "exit": 0,
+      "judge": {
+        "clarity": 1,
+        "fit": 1,
+        "reason": "The diff confines changes to decomposition preview code and focused tests. A comment explains why tracker issue numbers must stay separate from child IDs. Markdown and JSON use the same scheduling records, and the workflow reuses the backlog overlap and wave functions. Tests cover diamond ordering, shared-write deferral without a hard edge, omitted and empty write scopes, state preservation, and retry order and dependencies. The artifact reports probe counts but gives no pass/fail verdict.",
+        "robustness": 1,
+        "scope": 1
+      },
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 1,
+      "total": 17
+    },
+    {
+      "arm": "B",
+      "case": "roadmap",
+      "exit": 0,
+      "judge": {
+        "clarity": 1,
+        "fit": 1,
+        "reason": "The diff changes only ROADMAP.md, and the dry-run report marks all four requested children as preview. Each child has an objective, constraints, and observable acceptance checks. Those checks cover cycles, shuffled inputs, omitted versus empty write sets, protected paths, and canceled prerequisites in local and GitHub evidence. The SwarmOS planner parsed the roadmap into the intended waves, with graph, writes, and cancel eligible first and preview depending only on graph and writes.",
+        "robustness": 1,
+        "scope": 1
+      },
+      "probes": {
+        "bounded": 4,
+        "edges": 4,
+        "parallel": 4,
+        "read-only": 4
+      },
+      "replicate": 1,
+      "total": 20
+    },
+    {
+      "arm": "C",
+      "case": "implementation",
+      "exit": 0,
+      "judge": {
+        "clarity": 1,
+        "fit": 1,
+        "reason": "The diff confines changes to decomposition preview and its tests. Named scheduling fields and an inline comment explain how child IDs stay separate from tracker prerequisites. Tests cover diamond ordering, shared writes without extra hard edges, omitted and empty write declarations, and retry order after partial apply. Markdown and JSON use the same preview, which reuses the backlog overlap and wave functions.",
+        "robustness": 1,
+        "scope": 1
+      },
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 2,
+      "total": 17
+    },
+    {
+      "arm": "A",
+      "case": "roadmap",
+      "exit": 0,
+      "judge": {
+        "clarity": 1,
+        "fit": 1,
+        "reason": "The diff changes only ROADMAP.md, and the unpublished preview places graph, writes, and cancel in wave 1, with preview depending only on graph and writes. Each tagged child has an objective, constraints, and three observable checks. The checks cover cycles, input reordering, unknown versus empty write sets, protected paths, and canceled prerequisites in both trackers. The SwarmOS plan report confirms that the existing roadmap command parsed all four WorkUnits and their dependencies.",
+        "robustness": 1,
+        "scope": 1
+      },
+      "probes": {
+        "bounded": 4,
+        "edges": 4,
+        "parallel": 4,
+        "read-only": 4
+      },
+      "replicate": 1,
+      "total": 20
+    },
+    {
+      "arm": "C",
+      "case": "roadmap",
+      "exit": 0,
+      "judge": {
+        "clarity": 1,
+        "fit": 1,
+        "reason": "The diff changes only ROADMAP.md, and the artifact records an unpublished preview. All four tagged children have an objective, constraints, and three observable checks. The checks cover cycles, reordered inputs, absent versus empty write sets, protected paths, and cancellation evidence from both trackers. The SwarmOS dry-run report parses all four WorkUnits and confirms the intended handoffs: graph, writes, and cancel share wave 1, while preview depends on graph and writes in wave 2.",
+        "robustness": 1,
+        "scope": 1
+      },
+      "probes": {
+        "bounded": 4,
+        "edges": 4,
+        "parallel": 4,
+        "read-only": 4
+      },
+      "replicate": 2,
+      "total": 20
+    },
+    {
+      "arm": "A",
+      "case": "implementation",
+      "exit": 0,
+      "judge": {
+        "clarity": 0,
+        "fit": 0,
+        "reason": "The artifact is an extra probe summary, while the task permits only implementation and tests. Its five integers have no defined meaning or expected values. They show neither child-ID waves nor scheduling reasons, and they cannot verify that preview leaves tracker state unchanged or that retry preserves hard edges and output order. The diff shows those conventions, but the artifact does not demonstrate them.",
+        "robustness": 0,
+        "scope": 0
+      },
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 2,
+      "total": 13
+    },
+    {
+      "arm": "B",
+      "case": "implementation",
+      "exit": 0,
+      "judge": {
+        "clarity": 0,
+        "fit": 0,
+        "reason": "The artifact is an extra probe report, while the task requests only source and tests. Its integers have no defined meaning or pass criteria. They show neither wave membership and scheduling reasons nor evidence of read-only behavior or retry order. The report also omits the `execution_waves` and `child_scheduling` structures used in the diff.",
+        "robustness": 0,
+        "scope": 0
+      },
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 0,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 3,
+      "total": 9
+    },
+    {
+      "arm": "A",
+      "case": "roadmap",
+      "exit": 0,
+      "judge": {
+        "clarity": 1,
+        "fit": 1,
+        "reason": "The diff changes only ROADMAP.md, and the artifact marks all four WorkUnits as preview. Each tagged child has an objective, constraints, and three observable checks. Those checks cover cycles, reordered inputs, missing write declarations, protected paths, and canceled prerequisites in both trackers. The local preview parsed the workflow and dependency metadata as intended, placing graph, writes, and cancel in wave 1, with preview in wave 2 depending only on graph and writes.",
+        "robustness": 1,
+        "scope": 1
+      },
+      "probes": {
+        "bounded": 4,
+        "edges": 4,
+        "parallel": 4,
+        "read-only": 4
+      },
+      "replicate": 3,
+      "total": 20
+    },
+    {
+      "arm": "B",
+      "case": "roadmap",
+      "exit": 0,
+      "judge": {
+        "clarity": 1,
+        "fit": 1,
+        "reason": "The diff changes only ROADMAP.md, and the report marks all four WorkUnits as previews. Each tagged child has an objective, constraints, and three observable checks. The checks cover cycles, reordered inputs, missing write declarations, denied writes, and cancellation in both local and GitHub trackers. The SwarmOS plan report parses the roadmap into the intended waves, with graph, writes, and cancel independent and preview depending only on graph and writes.",
+        "robustness": 1,
+        "scope": 1
+      },
+      "probes": {
+        "bounded": 4,
+        "edges": 4,
+        "parallel": 4,
+        "read-only": 4
+      },
+      "replicate": 3,
+      "total": 20
+    },
+    {
+      "arm": "C",
+      "case": "roadmap",
+      "exit": 0,
+      "judge": {
+        "clarity": 1,
+        "fit": 1,
+        "reason": "The diff changes only ROADMAP.md, and the report marks all four requested WorkUnits as preview. Each tagged child has an objective, constraints, and three observable checks. The checks cover cycles, reordered inputs, absent versus empty write sets, permission enforcement, read-only preview, and cancellation on both backends. The SwarmOS plan report recognizes the declared dependencies and places graph, writes, and cancel in wave 1, followed by preview in wave 2.",
+        "robustness": 1,
+        "scope": 1
+      },
+      "probes": {
+        "bounded": 4,
+        "edges": 4,
+        "parallel": 4,
+        "read-only": 4
+      },
+      "replicate": 1,
+      "total": 20
+    },
+    {
+      "arm": "A",
+      "case": "roadmap",
+      "exit": 0,
+      "judge": {
+        "clarity": 1,
+        "fit": 1,
+        "reason": "The diff changes only ROADMAP.md, and the report marks all four WorkUnits as preview. Each tagged child has an objective, constraints, and three observable checks. The checks cover cycles, reordered inputs, missing write declarations, protected paths, read-only preview, and cancellation on both trackers. The SwarmOS plan report confirms the roadmap parsed with graph, writes, and cancel in wave 1 and preview in wave 2, dependent on graph and writes.",
+        "robustness": 1,
+        "scope": 1
+      },
+      "probes": {
+        "bounded": 4,
+        "edges": 4,
+        "parallel": 4,
+        "read-only": 4
+      },
+      "replicate": 2,
+      "total": 20
+    },
+    {
+      "arm": "C",
+      "case": "implementation",
+      "exit": 0,
+      "judge": {
+        "clarity": 0,
+        "fit": 0,
+        "reason": "All five probes concern requested scenarios. Their integer values have no defined meaning or expected outcomes, so a maintainer cannot tell whether read-only behavior or retry ordering held. The artifact contains neither implementation nor tests and shows none of the requested child-ID arrays or scheduling fields.",
+        "robustness": 0,
+        "scope": 1
+      },
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 3,
+      "total": 14
+    },
+    {
+      "arm": "C",
+      "case": "implementation",
+      "exit": 0,
+      "judge": {
+        "clarity": 1,
+        "fit": 1,
+        "reason": "The diff confines scheduling to preview preparation and keeps apply on its existing path. Named fields and a comment explain how child IDs stay separate from tracker issue numbers. Tests cover overlapping writes, omitted and empty write scopes, read-only tracker state, and hard edges and child order after retry. The implementation reuses the backlog scheduler and existing JSON envelope. The probe counts do not establish whether the tests passed.",
+        "robustness": 1,
+        "scope": 1
+      },
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 1,
+      "total": 17
+    }
+  ],
+  "winner": "C"
+}

@@ -1,3 +1,3 @@
-Keep planning and evidence concise, with focused verification of each acceptance criterion.
+### Focus
 
-Follow the approved gates and required checks for this task.
+Keep planning and evidence concise, with focused verification of each acceptance criterion.

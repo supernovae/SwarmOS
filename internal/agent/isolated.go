@@ -22,9 +22,7 @@ func (a *CLIAdapter) runIsolated(ctx context.Context, req RunRequest, lifecycle 
 		return nil, fmt.Errorf("isolated agent requires a verified authentication adapter and restricted networking")
 	}
 	// Agent prompt paths refer to the detached worker workspace, never a host path.
-	if req.SystemPrompt == "" {
-		req.SystemPrompt = ".swarm/active/SYSTEM_PROMPT.md"
-	}
+	req.SystemPrompt = req.systemPromptPath()
 	if filepath.IsAbs(req.SystemPrompt) {
 		rel, err := filepath.Rel(req.WorktreePath, req.SystemPrompt)
 		if err != nil || !filepath.IsLocal(rel) {
@@ -32,6 +30,7 @@ func (a *CLIAdapter) runIsolated(ctx context.Context, req RunRequest, lifecycle 
 		}
 		req.SystemPrompt = filepath.ToSlash(rel)
 	}
+	req.TaskPrompt = "The isolated workspace is a source snapshot. Git-based tests can create temporary repositories.\n\n" + req.TaskPrompt
 	bin, args := a.BuildCommand(req)
 	var out process.Output
 	transcript := newDiagnosticsTail()
@@ -57,11 +56,9 @@ func (a *CLIAdapter) runIsolated(ctx context.Context, req RunRequest, lifecycle 
 	var nativeVersion string
 	command := append([]string{bin}, args...)
 	if a.sandboxRuntime == "codex-native" {
-		prompt := fmt.Sprintf("Read %s and .swarm/active/WORKUNIT.md first.\n\n%s", req.SystemPrompt, req.TaskPrompt)
-		command, nativeVersion, err = sandbox.RunNativeCodex(ctx, req.WorktreePath, a.binary, req.Model, prompt, options, strings.EqualFold(req.Mode, "interactive"), in, stdout, stderr)
+		command, nativeVersion, err = sandbox.RunNativeCodex(ctx, req.WorktreePath, a.binary, req.Model, req.taskWithBundle(), options, strings.EqualFold(req.Mode, "interactive"), in, stdout, stderr)
 	} else if a.sandboxRuntime == "harness-tools-bwrap" {
-		prompt := fmt.Sprintf("Read %s and .swarm/active/WORKUNIT.md first.\n\n%s", req.SystemPrompt, req.TaskPrompt)
-		command, nativeVersion, err = sandbox.RunDelegatedHarness(ctx, req.WorktreePath, a.driver, a.binary, req.Model, prompt, options, strings.EqualFold(req.Mode, "interactive"), in, stdout, stderr)
+		command, nativeVersion, err = sandbox.RunDelegatedHarness(ctx, req.WorktreePath, a.driver, a.binary, req.Model, req.taskWithBundle(), options, strings.EqualFold(req.Mode, "interactive"), in, stdout, stderr)
 	} else {
 		err = sandbox.RunWorker(ctx, req.WorktreePath, bin, args, options, in, stdout, stderr)
 	}

@@ -1,3 +1,3 @@
-Run a bounded investigation with a reversible probe and record a decision artifact.
+### Focus
 
-Follow the approved gates and required checks for this task.
+Run a bounded investigation with a reversible probe and record a decision artifact.

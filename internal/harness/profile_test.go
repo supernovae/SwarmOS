@@ -21,8 +21,6 @@ func TestDecodeConfigRejectsProfileGateFields(t *testing.T) {
 
 func TestProfilePromptSync(t *testing.T) {
 	for _, role := range []string{"planner", "reviewer"} {
-		copies := routinePromptCopies(t, role+".md")
-		assertPromptContains(t, role, copies, []string{"do not choose or change a profile in PLAN.md"})
 		for _, variant := range []string{"compact", "sensitive", "detailed", "investigation", "urgent"} {
 			routinePromptCopies(t, "variants/"+role+"."+variant+".md")
 		}

@@ -47,7 +47,7 @@ func TestCompilePRHarnessBundlePreservesUnmanagedInstructions(t *testing.T) {
 		}
 
 		sys := readActive(t, path, "SYSTEM_PROMPT.md")
-		for _, want := range []string{"coordinator-owned reference, not a per-role execution list", "developer-owned focused checks", "reuse applicable passing developer results"} {
+		for _, want := range []string{"coordinator-owned reference, not a per-role execution list", revisionPointer} {
 			if !strings.Contains(sys, want) {
 				t.Errorf("%s lacks %q", role, want)
 			}
@@ -77,7 +77,7 @@ func TestCompilePRHarnessBundlePreservesUnmanagedInstructions(t *testing.T) {
 			t.Fatal(err)
 		}
 		text := string(content)
-		if !strings.Contains(text, "Unmanaged instruction retained.") || !strings.Contains(text, "swarm pr work 31") || !strings.Contains(text, "swarm issue review-plan 7 --approve") || strings.Contains(text, "swarm issue submit 7") {
+		if !strings.Contains(text, "Unmanaged instruction retained.") || !strings.Contains(text, "swarm pr status 31") || strings.Contains(text, "swarm issue status 7") {
 			t.Fatalf("%s has incorrect PR pointer: %s", name, text)
 		}
 	}

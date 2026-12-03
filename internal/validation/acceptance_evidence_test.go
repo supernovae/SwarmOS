@@ -12,6 +12,24 @@ import (
 func evidenceBlock(raw string) string {
 	return AcceptanceEvidenceStart + "\n" + raw + "\n" + AcceptanceEvidenceEnd
 }
+
+func TestAcceptanceEvidenceTemplateUsesApprovedCriteria(t *testing.T) {
+	criteria := []string{"Preserve \"quotes\" and é", "Treat " + AcceptanceEvidenceEnd + " as literal text"}
+	snapshot := CaptureAcceptanceEvidence(string(contract.AcceptanceEvidenceTemplate(criteria)))
+	if snapshot.State != "valid" {
+		t.Fatalf("generated acceptance template cannot be parsed: %+v", snapshot)
+	}
+	assessment := AssessAcceptance(criteria, snapshot)
+	if len(assessment.Blockers) != len(criteria) {
+		t.Fatalf("generated template must leave all criteria unmet: %+v", assessment)
+	}
+	for i, blocker := range assessment.Blockers {
+		if blocker.Index != i+1 || blocker.Criterion != criteria[i] || blocker.Reason != "unmet" {
+			t.Fatalf("criterion %d lost exact identity: %+v", i+1, blocker)
+		}
+	}
+}
+
 func TestAcceptanceEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string

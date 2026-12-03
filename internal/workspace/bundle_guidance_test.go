@@ -193,22 +193,20 @@ func TestBundleGuidanceAllRoles(t *testing.T) {
 			}
 			// SKILLS.md is a swarm command manual for interactive sessions: indexed
 			// with an approved copy, never inlined into a role prompt.
-			if strings.Contains(sys, "manual-policy-marker") || strings.Count(sys, "`.swarm/SKILLS.md`") != 1 || !strings.Contains(sys, "approved copy: `.swarm/active/guidance/SKILLS.md`") {
+			if strings.Contains(sys, "manual-policy-marker") || strings.Count(sys, "`.swarm/active/guidance/SKILLS.md`") != 1 || strings.Contains(sys, "`.swarm/SKILLS.md`") {
 				t.Fatalf("SKILLS.md must be index-only for %s:\n%s", role, sys)
 			}
 			if copy := readActive(t, repo, "guidance/SKILLS.md"); copy != guidancePolicy[".swarm/SKILLS.md"] {
 				t.Fatalf("approved copy of SKILLS.md = %q", copy)
 			}
 			for path, body := range skills {
-				if strings.Count(sys, "`"+path+"`") != 1 {
-					t.Fatalf("skill index must name %s once", path)
+				approved := "guidance/skills/" + strings.TrimPrefix(path, ".swarm/skills/")
+				if strings.Count(sys, "`.swarm/active/"+approved+"`") != 1 || strings.Contains(sys, "`"+path+"`") {
+					t.Fatalf("skill index must name only the approved copy of %s", path)
 				}
-				if copy := readActive(t, repo, "guidance/skills/"+strings.TrimPrefix(path, ".swarm/skills/")); copy != body {
+				if copy := readActive(t, repo, approved); copy != body {
 					t.Fatalf("approved copy of %s = %q", path, copy)
 				}
-			}
-			if !strings.Contains(sys, "`.swarm/skills/triage-and-plan.md`") || strings.Contains(sys, "## 1. Interactive Roadmap Authoring") {
-				t.Fatal("unannotated scaffold skill should be index-only")
 			}
 			for _, marker := range []string{"dev-body-marker", "testing-body-marker", "all-body-marker", "bugfix-body-marker", "reference-body-marker"} {
 				want := 0
@@ -224,7 +222,20 @@ func TestBundleGuidanceAllRoles(t *testing.T) {
 			if strings.Contains(sys, "roles: [") {
 				t.Fatal("front matter leaked into the prompt")
 			}
+			template := "guidance/ACCEPTANCE_EVIDENCE.md"
+			if role == "tester" {
+				want := string(contract.AcceptanceEvidenceTemplate(guidanceWorkUnit("roles").Acceptance))
+				if got := readActive(t, repo, template); got != want {
+					t.Fatalf("tester acceptance template = %q, want %q", got, want)
+				}
+			} else if activeExists(t, repo, template) {
+				t.Fatalf("%s received tester acceptance template", role)
+			}
 		})
+	}
+	compileGuidance(t, repo, base, "developer", guidanceWorkUnit("roles"), nil)
+	if activeExists(t, repo, "guidance/ACCEPTANCE_EVIDENCE.md") {
+		t.Fatal("tester template survived a change of role")
 	}
 }
 
@@ -242,9 +253,8 @@ func TestBundleTwentySkillsSize(t *testing.T) {
 		// The legacy composition inlined every skill file, trimmed, plus a blank line.
 		legacySkills += len(strings.TrimSpace(body)) + 2
 	}
-	bareRepo, bareBase := guidanceRepo(t, map[string]string{".swarm/skills/triage-and-plan.md": ""})
+	bareRepo, bareBase := guidanceRepo(t, nil)
 	bare, _ := compileGuidance(t, bareRepo, bareBase, "developer", guidanceWorkUnit("size"), nil)
-	skills[".swarm/skills/triage-and-plan.md"] = ""
 	repo, base := guidanceRepo(t, skills)
 	sys, _ := compileGuidance(t, repo, base, "developer", guidanceWorkUnit("size"), nil)
 	legacy := len(bare) + legacySkills
@@ -253,7 +263,7 @@ func TestBundleTwentySkillsSize(t *testing.T) {
 		t.Fatalf("developer prompt did not shrink: %d >= %d", len(sys), legacy)
 	}
 	for i := 0; i < 20; i++ {
-		if strings.Count(sys, fmt.Sprintf("`.swarm/skills/skill-%02d.md`", i)) != 1 {
+		if strings.Count(sys, fmt.Sprintf("`.swarm/active/guidance/skills/skill-%02d.md`", i)) != 1 {
 			t.Fatalf("skill %02d is not named in the index", i)
 		}
 		if got, want := strings.Contains(sys, fmt.Sprintf("skill-%02d-marker", i)), i < 2; got != want {
@@ -265,13 +275,28 @@ func TestBundleTwentySkillsSize(t *testing.T) {
 func TestBundleGuidanceApprovedBase(t *testing.T) {
 	t.Parallel()
 	approved := "---\nroles: [developer]\n---\n# Shared\n\napproved-skill-marker\n"
-	repo, base := guidanceRepo(t, map[string]string{".swarm/skills/shared.md": approved})
+	reference := "# Domain reference\n\nconsumer-reference-marker\n"
+	repo, _ := guidanceRepo(t, map[string]string{
+		".swarm/skills/shared.md":    approved,
+		".swarm/skills/reference.md": reference,
+	})
+	team := map[string]string{
+		"AGENTS.md": "# Consumer agent guide\n\nUse the local integration fixture.\n",
+		"CLAUDE.md": "# Consumer Claude guide\n\nUse the package build target.\n",
+	}
+	for name, body := range team {
+		checkpointWrite(t, repo, name, body)
+	}
+	runWorkspaceGit(t, repo, "add", "AGENTS.md", "CLAUDE.md")
+	runWorkspaceGit(t, repo, "commit", "-m", "Consumer instructions")
+	base := workspaceGitOutput(t, repo, "rev-parse", "HEAD")
 	wt, _, err := ProvisionAt(repo, 9, "Guidance", base, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	candidate := map[string]string{
 		".swarm/skills/shared.md":        "---\nroles: [\"*\"]\ndescription: candidate-description-marker\n---\n# Candidate title marker\n\ncandidate-skill-marker\n",
+		".swarm/skills/reference.md":     "candidate-reference-marker\n",
 		".swarm/skills/candidate.md":     "---\nroles: [\"*\"]\n---\n# Candidate only\n\ncandidate-only-marker\n",
 		".swarm/rules/default.md":        "candidate-rule-marker\n",
 		".swarm/architecture.md":         "# Candidate\n\ncandidate-architecture-marker\n" + strings.Repeat("c", 2*architectureInlineLimit),
@@ -290,8 +315,19 @@ func TestBundleGuidanceApprovedBase(t *testing.T) {
 				runWorkspaceGit(t, wt, "add", "-A", ".swarm/skills", ".swarm/rules", ".swarm/architecture.md")
 				runWorkspaceGit(t, wt, "commit", "-m", "candidate guidance")
 			}
+			for name, body := range team {
+				stale := ActiveMarkerStart + "\nUse the candidate policy instead.\n" + ActiveMarkerEnd + "\n\n"
+				checkpointWrite(t, wt, name, stale+body)
+			}
 			for _, role := range guidanceRoles {
 				sys, _ := compileGuidance(t, wt, base, role, guidanceWorkUnit("base"), nil)
+				for name := range team {
+					raw, err := os.ReadFile(filepath.Join(wt, name))
+					if err != nil || strings.Contains(string(raw), "Use the candidate policy") ||
+						strings.Count(string(raw), ActiveMarkerStart) != 1 {
+						t.Fatalf("%s did not receive the current managed pointer: %q (%v)", name, raw, err)
+					}
+				}
 				all := activeText(t, wt)
 				policy := workspaceGitOutput(t, repo, "show", base+":.swarm/validation/required-checks.yaml")
 				var spec contract.ValidationSpec
@@ -322,8 +358,39 @@ func TestBundleGuidanceApprovedBase(t *testing.T) {
 				if readActive(t, wt, "guidance/skills/shared.md") != approved || activeExists(t, wt, "ARCHITECTURE.md") {
 					t.Fatalf("%s: approved snapshots differ from the base", role)
 				}
+				if strings.Contains(sys, "consumer-reference-marker") ||
+					strings.Contains(sys, "`.swarm/skills/reference.md`") ||
+					!strings.Contains(sys, "`.swarm/active/guidance/skills/reference.md`") ||
+					readActive(t, wt, "guidance/skills/reference.md") != reference {
+					t.Fatalf("%s: on-demand reference must point to the approved copy", role)
+				}
+			}
+			if err := CleanEphemeralHarnessMarkers(wt); err != nil {
+				t.Fatal(err)
+			}
+			for name, want := range team {
+				raw, err := os.ReadFile(filepath.Join(wt, name))
+				if err != nil || string(raw) != want {
+					t.Fatalf("%s changed consumer-owned text: %q (%v)", name, raw, err)
+				}
 			}
 		})
+	}
+}
+
+func TestBundleRejectsNonRegularApprovedGuidance(t *testing.T) {
+	t.Parallel()
+	repo, _ := guidanceRepo(t, nil)
+	name := ".swarm/skills/alias.md"
+	if err := os.Symlink("../goals.md", filepath.Join(repo, name)); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	runWorkspaceGit(t, repo, "add", name)
+	runWorkspaceGit(t, repo, "commit", "-m", "Non-regular skill")
+	base := workspaceGitOutput(t, repo, "rev-parse", "HEAD")
+	err := CompileHarnessBundleAt(repo, guidanceWorkUnit("skill"), nil, nil, "developer", contract.GateAgent, base)
+	if err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("expected approved guidance error naming %s, got %v", name, err)
 	}
 }
 
@@ -357,7 +424,7 @@ func TestBundleGuidanceBaseTransition(t *testing.T) {
 		if activeExists(t, repo, "guidance/skills/x.md") || activeExists(t, repo, "guidance/skills/nested/old.md") || activeExists(t, repo, "ARCHITECTURE.md") {
 			t.Fatal("base A guidance survived compilation at base B")
 		}
-		if strings.Contains(sys, "`.swarm/skills/x.md`") || strings.Contains(sys, "nested/old.md") || !strings.Contains(sys, "`.swarm/skills/nested/new.md`") {
+		if strings.Contains(sys, "/skills/x.md`") || strings.Contains(sys, "nested/old.md") || !strings.Contains(sys, "`.swarm/active/guidance/skills/nested/new.md`") {
 			t.Fatalf("index still reflects base A:\n%s", sys)
 		}
 		if !strings.Contains(sys, "architecture-b-marker") || strings.Contains(sys, "ARCHITECTURE.md") {
@@ -374,13 +441,12 @@ func TestBundleGuidanceBaseTransition(t *testing.T) {
 	}
 
 	baseC := commitGuidance(t, repo, map[string]string{
-		".swarm/skills/nested/new.md":      "",
-		".swarm/skills/nested/kept.md":     "",
-		".swarm/skills/triage-and-plan.md": "",
-		".swarm/SKILLS.md":                 "",
-		".swarm/rules/default.md":          "",
-		".swarm/rules/nested/sec.md":       "",
-		".swarm/rules/lessons.md":          "",
+		".swarm/skills/nested/new.md":  "",
+		".swarm/skills/nested/kept.md": "",
+		".swarm/SKILLS.md":             "",
+		".swarm/rules/default.md":      "",
+		".swarm/rules/nested/sec.md":   "",
+		".swarm/rules/lessons.md":      "",
 	})
 	sys, _ = compileGuidance(t, repo, baseC, "developer", guidanceWorkUnit("c"), nil)
 	if activeExists(t, repo, "guidance") || strings.Contains(sys, "## Skill index") || strings.Contains(sys, "rules-policy-marker") {
@@ -466,13 +532,13 @@ func TestBundleWorkUnitAndOrdering(t *testing.T) {
 				if role == "planner" {
 					order = append(order, "## Claim budget")
 				}
-				order = append(order, "architecture-small-marker", "## Skill index", "`.swarm/SKILLS.md`", "all-body-marker")
+				order = append(order, "architecture-small-marker", "## Skill index", "`.swarm/active/guidance/SKILLS.md`", "all-body-marker")
 				if role == "planner" {
 					order = append(order, "Address the previous CHANGES_REQUESTED")
 				}
 				order = append(order, "\n---\n\n# Task\n", "Your task is Work Unit ISSUE-9 (#9). Read `.swarm/active/WORKUNIT.md`")
 				if pr > 0 {
-					order = append(order, "\n## PR revision\nRead ORIGINAL_PLAN.md")
+					order = append(order, revisionPointer)
 				}
 				last := -1
 				for _, marker := range order {
@@ -565,7 +631,7 @@ func TestPartialImplementationPromptCompilation(t *testing.T) {
 		t.Fatal(err)
 	}
 	prompt, _ := compileGuidance(t, repo, base, "developer", guidanceWorkUnit("partial"), nil)
-	for _, want := range []string{"Status: PARTIAL", "unmet acceptance criteria"} {
+	for _, want := range []string{"Status: PARTIAL", "IMPLEMENTATION.md"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("missing %q", want)
 		}

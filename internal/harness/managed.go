@@ -219,7 +219,7 @@ const (
 	harnessSection = harnessSectionStart + `
 ## SwarmOS
 
-This repository uses SwarmOS for contract-driven work. Coding agents: read ` + "`.swarm/SKILLS.md`" + ` for the issue and PR workflow, ` + "`.swarm/goals.md`" + ` and ` + "`.swarm/rules/`" + ` for project rules, and ` + "`.swarm/validation/required-checks.yaml`" + ` for the checks to run. Inside a task worktree, read ` + "`.swarm/active/WORKUNIT.md`" + ` and ` + "`.swarm/active/SYSTEM_PROMPT.md`" + ` first.
+In a SwarmOS task worktree, read ` + "`.swarm/active/WORKUNIT.md`" + ` and ` + "`.swarm/active/SYSTEM_PROMPT.md`" + ` before changing files.
 ` + harnessSectionEnd
 )
 
@@ -267,7 +267,7 @@ func (w *managedWriter) writeAgentsFile(rel string, template []byte) error {
 }
 
 // Bump when the built-in role or variant prompt inventory changes.
-const promptScaffoldRevision = 1
+const promptScaffoldRevision = 2
 
 func promptScaffoldInventory() []string {
 	names := []string{"planner.md", "reviewer.md", "developer.md", "tester.md"}

@@ -1,3 +1,3 @@
-Smallest mitigation first; file root cause as a follow-up.
+### Focus
 
-Follow the approved gates and required checks for this task.
+Smallest mitigation first; file root cause as a follow-up.

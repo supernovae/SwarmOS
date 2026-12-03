@@ -629,6 +629,7 @@ func TestRepoInitMergePrompts(t *testing.T) {
 
 func TestDoctorPromptScaffoldTrackedRevision(t *testing.T) {
 	root, oldHead := promptUpgradeFixture(t)
+	currentRevision := harness.AssessPromptScaffold(root).ExpectedRevision
 	check := func(sha string, revision int, commitFirst, refresh bool) {
 		t.Helper()
 		for _, args := range [][]string{nil, {"--json"}} {
@@ -678,9 +679,9 @@ func TestDoctorPromptScaffoldTrackedRevision(t *testing.T) {
 	check(oldHead, 0, true, false)
 	prGit(t, root, "commit", "-m", "prompt upgrade")
 	head := prGit(t, root, "rev-parse", "HEAD")
-	check(head, 1, false, true)
+	check(head, currentRevision, false, true)
 	writePromptUpgradeFile(t, root, "unrelated.md", "in progress")
 	prGit(t, root, "add", "unrelated.md")
 	writePromptUpgradeFile(t, root, "unrelated.md", "edited again")
-	check(head, 1, false, true)
+	check(head, currentRevision, false, true)
 }

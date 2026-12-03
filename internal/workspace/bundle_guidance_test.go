@@ -315,8 +315,19 @@ func TestBundleGuidanceApprovedBase(t *testing.T) {
 				runWorkspaceGit(t, wt, "add", "-A", ".swarm/skills", ".swarm/rules", ".swarm/architecture.md")
 				runWorkspaceGit(t, wt, "commit", "-m", "candidate guidance")
 			}
+			for name, body := range team {
+				stale := ActiveMarkerStart + "\nUse the candidate policy instead.\n" + ActiveMarkerEnd + "\n\n"
+				checkpointWrite(t, wt, name, stale+body)
+			}
 			for _, role := range guidanceRoles {
 				sys, _ := compileGuidance(t, wt, base, role, guidanceWorkUnit("base"), nil)
+				for name := range team {
+					raw, err := os.ReadFile(filepath.Join(wt, name))
+					if err != nil || strings.Contains(string(raw), "Use the candidate policy") ||
+						strings.Count(string(raw), ActiveMarkerStart) != 1 {
+						t.Fatalf("%s did not receive the current managed pointer: %q (%v)", name, raw, err)
+					}
+				}
 				all := activeText(t, wt)
 				policy := workspaceGitOutput(t, repo, "show", base+":.swarm/validation/required-checks.yaml")
 				var spec contract.ValidationSpec

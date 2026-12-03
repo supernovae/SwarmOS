@@ -56,10 +56,11 @@ func ValidateSwarmVersionPin(version string) error {
 }
 
 type StackProfile struct {
-	Language string
-	BuildCmd string
-	TestCmd  string
-	LintCmd  string
+	Language    string
+	BuildCmd    string
+	TestCmd     string
+	LintCmd     string
+	Conventions []string
 }
 
 // GoFmtCheckCommand fails when gofmt lists unformatted files or cannot run.
@@ -73,6 +74,11 @@ func DetectStack(repoRoot string) StackProfile {
 			BuildCmd: "go build ./...",
 			TestCmd:  "go test ./...",
 			LintCmd:  "go vet ./...",
+			Conventions: []string{
+				"Format all code with gofmt.",
+				"Keep packages focused with minimal exported surface area.",
+				"Table-driven unit tests for edge cases and error paths.",
+			},
 		}
 	case fileExists(filepath.Join(repoRoot, "Cargo.toml")):
 		return StackProfile{
@@ -80,6 +86,10 @@ func DetectStack(repoRoot string) StackProfile {
 			BuildCmd: "cargo build",
 			TestCmd:  "cargo test",
 			LintCmd:  "cargo clippy -- -D warnings",
+			Conventions: []string{
+				"Format with cargo fmt.",
+				"Avoid unwrap() in production code paths.",
+			},
 		}
 	case fileExists(filepath.Join(repoRoot, "pyproject.toml")) ||
 		fileExists(filepath.Join(repoRoot, "requirements.txt")) ||
@@ -89,6 +99,10 @@ func DetectStack(repoRoot string) StackProfile {
 			BuildCmd: "python3 -m compileall .",
 			TestCmd:  "pytest",
 			LintCmd:  "ruff check .",
+			Conventions: []string{
+				"Include type annotations on public functions.",
+				"Write isolated pytest fixtures.",
+			},
 		}
 	case fileExists(filepath.Join(repoRoot, "package.json")):
 		return StackProfile{
@@ -96,6 +110,10 @@ func DetectStack(repoRoot string) StackProfile {
 			BuildCmd: "npm run build --if-present",
 			TestCmd:  "npm test",
 			LintCmd:  "npm run lint --if-present",
+			Conventions: []string{
+				"Prefer strict TypeScript types over any.",
+				"Keep modules deterministic and side-effect free.",
+			},
 		}
 	default:
 		return StackProfile{
@@ -103,6 +121,9 @@ func DetectStack(repoRoot string) StackProfile {
 			BuildCmd: "printf '%s\\n' 'Configure project-specific required checks before approving work' >&2; exit 1",
 			TestCmd:  "printf '%s\\n' 'Configure project-specific required checks before approving work' >&2; exit 1",
 			LintCmd:  "printf '%s\\n' 'Configure project-specific required checks before approving work' >&2; exit 1",
+			Conventions: []string{
+				"Keep changes minimal, atomic, and well-tested.",
+			},
 		}
 	}
 }

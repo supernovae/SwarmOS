@@ -1,0 +1,119 @@
+{
+  "calibration": {
+    "base": {
+      "diamond": 0,
+      "read-only": 0,
+      "resumed": 0,
+      "shared": 0,
+      "unknown": 0
+    },
+    "reference": {
+      "diamond": 4,
+      "read-only": 3,
+      "resumed": 4,
+      "shared": 3,
+      "unknown": 2
+    }
+  },
+  "implementation": [
+    {
+      "arm": "A",
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 1
+    },
+    {
+      "arm": "A",
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 2
+    },
+    {
+      "arm": "A",
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 3
+    },
+    {
+      "arm": "B",
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 1
+    },
+    {
+      "arm": "B",
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 2
+    },
+    {
+      "arm": "B",
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 0,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 3
+    },
+    {
+      "arm": "C",
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 1
+    },
+    {
+      "arm": "C",
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 2
+    },
+    {
+      "arm": "C",
+      "probes": {
+        "diamond": 4,
+        "read-only": 0,
+        "resumed": 4,
+        "shared": 3,
+        "unknown": 2
+      },
+      "replicate": 3
+    }
+  ]
+}

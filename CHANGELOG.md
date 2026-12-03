@@ -4,6 +4,10 @@ Notable changes to SwarmOS, newest first. Upgrade `swarm` and rerun `swarm repo 
 
 ## Unreleased
 
+## v0.12.0
+
+- Ship smaller agent guides, link skills to approved copies, and provide testers with a generated acceptance evidence template.
+
 ## v0.11.0
 
 - Configure workflow roles with the generated config and onboarding guide, and see the selected harness, model, effort and policy in doctor and issue work dry-runs.

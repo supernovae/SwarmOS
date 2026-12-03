@@ -2,34 +2,29 @@ package harness
 
 import (
 	"os"
-	"strings"
 	"testing"
 )
 
-// AGENTS.md is read by people and interactive agents; headless roles see only
-// the compiled prompt built from .swarm/. The codebase map and security
-// invariants live in .swarm/ and AGENTS.md mirrors them verbatim, so a change
-// to either copy fails here until both agree.
-func TestAgentsGuideMirrorsCompiledGuidance(t *testing.T) {
-	agents, err := os.ReadFile("../../AGENTS.md")
+func TestDefaultAgentGuidanceBudget(t *testing.T) {
+	rootGuide, err := os.ReadFile("../../AGENTS.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	guide := strings.ReplaceAll(string(agents), "\r\n", "\n")
-	for _, source := range []string{"../../.swarm/architecture.md", "../../.swarm/rules/security.md"} {
-		raw, err := os.ReadFile(source)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, body, ok := strings.Cut(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-		if !ok || strings.TrimSpace(body) == "" {
-			t.Fatalf("%s has no body after its heading", source)
-		}
-		if !strings.Contains(guide, strings.TrimSpace(body)) {
-			t.Fatalf("AGENTS.md does not mirror %s; edit the .swarm file and copy its body into AGENTS.md", source)
-		}
+	scaffold, err := embeddedTemplates.ReadFile("templates/swarm/AGENTS.md")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(guide, "## Who reads what") {
-		t.Fatal("AGENTS.md lacks the reader table")
+	for _, guide := range []struct {
+		name  string
+		size  int
+		limit int
+	}{
+		{"SwarmOS AGENTS.md", len(rootGuide), 1024},
+		{"scaffold AGENTS.md", len(scaffold), 256},
+		{"managed SwarmOS section", len(harnessSection), 256},
+	} {
+		if guide.size > guide.limit {
+			t.Errorf("%s is %d bytes, budget is %d", guide.name, guide.size, guide.limit)
+		}
 	}
 }

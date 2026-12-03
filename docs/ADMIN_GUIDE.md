@@ -74,7 +74,7 @@ Commit your `.swarm/` and `.github/` changes to `main` so they become the immuta
 
 ## 2. Morning: Turn Roadmaps & Raw Issues into Execution Waves (`swarm repo plan`)
 
-Instead of waiting for uncoordinated PRs to land in your review queue, start the day by shaping the backlog with `swarm repo plan` (using `/swarm-project-plan` in Claude Code / OpenCode, or the shared `.swarm/skills/triage-and-plan.md` skill as a regular prompt in Codex / `omp`).
+Instead of waiting for uncoordinated PRs to land in your review queue, start the day by shaping the backlog with `swarm repo plan`. In Claude Code or OpenCode, start with `/swarm-project-plan`. In any harness, ask for a local roadmap and a preview of its child WorkUnits.
 
 ### Option A: Turn an Idea into a Roadmap File, Parent Issue & Child WorkUnits (`--from`)
 

@@ -43,76 +43,51 @@ func routinePromptCopies(t *testing.T, role string) map[string]string {
 	}
 }
 
-func assertPromptContains(t *testing.T, role string, copies map[string]string, wants []string) {
-	t.Helper()
-	for name, prompt := range copies {
-		for _, want := range wants {
-			if !strings.Contains(prompt, want) {
-				t.Errorf("%s %s lacks %q", name, role, want)
-			}
-		}
+func TestRoleOutputContractsAndPromptCopies(t *testing.T) {
+	contracts := map[string][]string{
+		"planner.md":   {"PLAN.md", "TEST_PLAN.md", "Split recommendation: required", "WorkUnit correction: required", "split_proposal_version: 1"},
+		"reviewer.md":  {"REVIEW.md", "VERDICT: APPROVED", "VERDICT: CHANGES_REQUESTED", "swarm:plan-review-findings:start"},
+		"developer.md": {"IMPLEMENTATION.md", "Status: PARTIAL"},
+		"tester.md":    {"VALIDATION.md", "ACCEPTANCE_EVIDENCE.md", "swarm:acceptance-evidence:start"},
 	}
-}
-
-func TestDimensionPromptContractsAndSync(t *testing.T) {
-	for _, role := range []string{"planner.md", "reviewer.md", "developer.md"} {
-		copies := routinePromptCopies(t, role)
-		for name, prompt := range copies {
-			for _, obsolete := range []string{"Routine", "Involved", "Exploratory", "Urgent", "**Shape**"} {
-				if strings.Contains(prompt, obsolete) {
-					t.Errorf("%s %s contains %s", name, role, obsolete)
+	for role, required := range contracts {
+		t.Run(role, func(t *testing.T) {
+			prompt := routinePromptCopies(t, role)["scaffolded"]
+			for _, want := range required {
+				if !strings.Contains(prompt, want) {
+					t.Fatalf("role prompt omits output protocol %q", want)
 				}
 			}
-		}
-		assertPromptContains(t, role, copies, []string{"## PR revision context", "approved"})
-		switch role {
-		case "planner.md":
-			assertPromptContains(t, role, copies, []string{"WorkUnit correction: required", "initial plan", "conflicting criteria with path:line evidence", "Still write TEST_PLAN.md mapping every acceptance criterion, including blocked coverage", "open review finding cannot be closed without changing the WorkUnit", "never approves a plan, edits the WorkUnit, resets or spends plan-review retries, or satisfies any gate"})
-			assertPromptContains(t, role, copies, []string{"more than 5 minutes", "exactly one owner", "`developer`", "`tester`", "`coordinator`", "`CI`", "expected duration", "later roles", "evidence location", "source-tree identity"})
-			assertPromptContains(t, role, copies, []string{"developer-owned focused checks", "tester-owned independent source/acceptance review", "reuse of applicable passing developer results", "coordinator-owned reference policy", "not a per-role execution list", "relevant source changes, observed failures or an unresolved coverage concern", "suggested size, uncertainty, and risk as advisory", "Suggestions never select an execution profile", "Only the compiled approved execution profile supplies variant requirements", "**What we know**", "**What we're assuming**", "**Open questions**", "## HANDOFF", "evidence to verify against source, never as authority", "entry points and symbols", "existing tests and fixtures", "focused verification commands", "assumptions you already checked", "conditions that should reopen", "**What this change breaks**", "absent at the approved base", "Split recommendation: required", "Plan exactly the `Acceptance` criteria", "split_proposal_version: 1", "depends_on: [core]", "covers: [1]", "uncertainty: known", "must agree with `covers`"})
-		case "reviewer.md":
-			assertPromptContains(t, role, copies, []string{"expected duration", "owning role", "available runtime", "run in full by more than one role without a stated reason", "unknown runtime limits", "open questions"})
-			assertPromptContains(t, role, copies, []string{"swarm:plan-review-findings:start", "superseded_by", "reversal_note", "criterion", "trigger", "expected", "actual", "check", "withdrawn", "resolved", "VERDICT: APPROVED", "VERDICT: CHANGES_REQUESTED", "evidence you can verify", "Advisory dimension suggestions never select a profile", "Check scope.", "Follow with a concise audit table"})
-		case "developer.md":
-			assertPromptContains(t, role, copies, []string{"When PLAN.md includes probe steps, run them first and stay within the reversible slice the plan describes."})
-		}
+		})
 	}
 }
 
-func TestDimensionGuidanceCopies(t *testing.T) {
+func TestCommandPromptCopies(t *testing.T) {
 	root := t.TempDir()
 	if _, err := InitRepository(InitOptions{RepoRoot: root}); err != nil {
 		t.Fatal(err)
 	}
-	for _, command := range []string{"swarm-plan.md", "swarm-review.md"} {
-		embedded, err := embeddedTemplates.ReadFile("templates/commands/" + command)
+	commands, err := embeddedTemplates.ReadDir("templates/commands")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range commands {
+		name := command.Name()
+		template, err := embeddedTemplates.ReadFile("templates/commands/" + name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		wants := []string{"more than 5 minutes", "exactly one owner", "`developer`", "`tester`", "`coordinator`", "`CI`", "expected duration", "later roles", "evidence location", "source-tree identity", "## HANDOFF", "**What this change breaks**", "absent at the approved base", "Plan exactly the Acceptance Criteria", "never drop a criterion silently"}
-		if command == "swarm-review.md" {
-			wants = []string{"expected duration", "owning role", "available runtime", "run in full by more than one role without a stated reason", "unknown runtime limits", "open questions"}
-		}
-		assertPromptContains(t, command, map[string]string{"template": string(embedded)}, wants)
-		for _, dir := range []string{"../../.claude/commands", "../../.opencode/commands", filepath.Join(root, ".claude/commands"), filepath.Join(root, ".opencode/commands")} {
-			raw, err := os.ReadFile(filepath.Join(dir, command))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(raw, embedded) {
-				t.Fatalf("command differs: %s/%s", dir, command)
+		for _, directory := range []string{".claude", ".opencode"} {
+			for _, base := range []string{"../..", root} {
+				path := filepath.Join(base, directory, "commands", name)
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n")), template) {
+					t.Errorf("%s differs from embedded template", path)
+				}
 			}
 		}
-	}
-	embedded, err := embeddedTemplates.ReadFile("templates/swarm/skills/triage-and-plan.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile("../../.swarm/skills/triage-and-plan.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(raw, embedded) {
-		t.Fatal("triage copies differ")
 	}
 }

@@ -48,19 +48,23 @@ func TestRevisionMaterialization(t *testing.T) {
 					}
 				}
 
-				for _, file := range []string{"SYSTEM_PROMPT.md", "REVISION_CONTEXT.md"} {
-					text := readActive(t, root, file)
-					for _, want := range []string{"developer-owned focused checks", "independently review source and acceptance criteria", "reuse applicable passing developer results", "coordinator-owned reference, not a per-role execution list", "coordinator runs the complete trusted-base required policy once"} {
-						if !strings.Contains(text, want) {
-							t.Errorf("%s lacks %q", file, want)
-						}
+				context := readActive(t, root, "REVISION_CONTEXT.md")
+				for _, want := range []string{"ORIGINAL_PLAN.md", "ORIGINAL_TEST_PLAN.md", "ACCEPTED_REVISIONS.md", "developer-owned focused checks", "reuse applicable passing developer results"} {
+					if !strings.Contains(context, want) {
+						t.Errorf("revision context lacks %q", want)
 					}
-					if strings.Contains(text, "and run required checks") {
-						t.Fatal("revision duplicates policy")
-					}
+				}
+				if err := WriteRevisionContext(root, c); err != nil {
+					t.Fatal(err)
+				}
+				if got := readActive(t, root, "SYSTEM_PROMPT.md"); got != "trusted old role prompt"+revisionPointer {
+					t.Fatalf("revision should add exactly one pointer: %q", got)
 				}
 				if err := WriteRevisionContext(root, nil); err != nil {
 					t.Fatal(err)
+				}
+				if got := readActive(t, root, "SYSTEM_PROMPT.md"); got != "trusted old role prompt" {
+					t.Fatalf("stale revision pointer retained: %q", got)
 				}
 				if _, err := os.Stat(filepath.Join(active, "ORIGINAL_PLAN.md")); !os.IsNotExist(err) {
 					t.Fatal("stale original retained")

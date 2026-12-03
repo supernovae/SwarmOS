@@ -922,7 +922,13 @@ func approvedMarkdownFiles(ctx context.Context, worktreePath, baseSHA, dir strin
 	var files []string
 	for _, record := range strings.Split(out, "\x00") {
 		metadata, name, ok := strings.Cut(record, "\t")
-		if !ok || (name != dir && !strings.HasSuffix(strings.ToLower(name), ".md")) {
+		if !ok {
+			continue
+		}
+		if name == dir {
+			return nil, fmt.Errorf("approved guidance directory %q must be a directory", name)
+		}
+		if !strings.HasSuffix(strings.ToLower(name), ".md") {
 			continue
 		}
 		mode, _, _ := strings.Cut(metadata, " ")
@@ -1075,27 +1081,19 @@ func compileHarnessBundle(worktreePath string, wu *contract.WorkUnit, wf *contra
 		return err
 	}
 
-	pointerBlock := fmt.Sprintf(`%s
-## Active SwarmOS Work Unit: %s (#%d)
-
-- **Active Role**: `+"`%s`"+`
-- **Work Unit Contract**: `+"`.swarm/active/WORKUNIT.md`"+`
-- **System & Role Instructions**: `+"`.swarm/active/SYSTEM_PROMPT.md`"+`
-- **Plan Artifact Path**: `+"`.swarm/active/PLAN.md`"+`
-- **Test Plan Artifact Path**: `+"`.swarm/active/TEST_PLAN.md`"+`
-- **Review Artifact Path**: `+"`.swarm/active/REVIEW.md`"+`
-- **Slash Commands**: `+"`/swarm-plan`"+`, `+"`/swarm-review`"+`, `+"`/swarm-implement`"+`, `+"`/swarm-validate`"+`, `+"`/swarm-project-plan`"+`
-- **Interactive Staging CLI**: /swarm-plan -> `+"`swarm issue stage %d --phase plan`"+` -> `+"`swarm issue review-plan %d`"+` -> /swarm-implement -> `+"`swarm issue validate %[5]d`"+` -> `+"`swarm issue stage %[7]d --phase implement`"+` -> `+"`swarm issue renew %[5]d`"+` -> `+"`swarm issue submit %[8]d`"+`
-
-Use review-plan only for the configured gate; a human gate requires an independent maintainer with --approve. Renew explicitly within the approved claim budget.
-
-Always read `+"`.swarm/active/WORKUNIT.md`"+` and `+"`.swarm/active/SYSTEM_PROMPT.md`"+` before making changes.
-%[9]s`, ActiveMarkerStart, wu.ID, wu.IssueNumber, role, wu.IssueNumber, wu.IssueNumber, wu.IssueNumber, wu.IssueNumber, ActiveMarkerEnd)
+	heading := fmt.Sprintf("Active SwarmOS Work Unit %s (#%d)", wu.ID, wu.IssueNumber)
+	status := fmt.Sprintf("swarm issue status %d", wu.IssueNumber)
+	pointerBlock := activeTaskPointer(heading, role, status)
 
 	if err := injectActivePointer(worktreePath, pointerBlock); err != nil {
 		return err
 	}
 	return configureWorktreeExclude(worktreePath)
+}
+
+func activeTaskPointer(heading, role, status string) string {
+	return fmt.Sprintf("%s\n## %s\n\nRead `.swarm/active/WORKUNIT.md` and `.swarm/active/SYSTEM_PROMPT.md` before acting as `%s`. For claim and workflow status, run `%s`.\n%s",
+		ActiveMarkerStart, heading, role, status, ActiveMarkerEnd)
 }
 
 // injectActivePointer writes the ephemeral active-task block into the agent

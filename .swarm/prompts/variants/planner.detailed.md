@@ -1,3 +1,3 @@
-Write a detailed handoff covering area boundaries, dependencies and validation evidence.
+### Focus
 
-Follow the approved gates and required checks for this task.
+Write a detailed handoff covering area boundaries, dependencies and validation evidence.

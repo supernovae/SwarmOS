@@ -56,11 +56,10 @@ func ValidateSwarmVersionPin(version string) error {
 }
 
 type StackProfile struct {
-	Language    string
-	BuildCmd    string
-	TestCmd     string
-	LintCmd     string
-	Conventions []string
+	Language string
+	BuildCmd string
+	TestCmd  string
+	LintCmd  string
 }
 
 // GoFmtCheckCommand fails when gofmt lists unformatted files or cannot run.
@@ -74,11 +73,6 @@ func DetectStack(repoRoot string) StackProfile {
 			BuildCmd: "go build ./...",
 			TestCmd:  "go test ./...",
 			LintCmd:  "go vet ./...",
-			Conventions: []string{
-				"Format all code with gofmt.",
-				"Keep packages focused with minimal exported surface area.",
-				"Table-driven unit tests for edge cases and error paths.",
-			},
 		}
 	case fileExists(filepath.Join(repoRoot, "Cargo.toml")):
 		return StackProfile{
@@ -86,10 +80,6 @@ func DetectStack(repoRoot string) StackProfile {
 			BuildCmd: "cargo build",
 			TestCmd:  "cargo test",
 			LintCmd:  "cargo clippy -- -D warnings",
-			Conventions: []string{
-				"Format with cargo fmt.",
-				"Avoid unwrap() in production code paths.",
-			},
 		}
 	case fileExists(filepath.Join(repoRoot, "pyproject.toml")) ||
 		fileExists(filepath.Join(repoRoot, "requirements.txt")) ||
@@ -99,10 +89,6 @@ func DetectStack(repoRoot string) StackProfile {
 			BuildCmd: "python3 -m compileall .",
 			TestCmd:  "pytest",
 			LintCmd:  "ruff check .",
-			Conventions: []string{
-				"Include type annotations on public functions.",
-				"Write isolated pytest fixtures.",
-			},
 		}
 	case fileExists(filepath.Join(repoRoot, "package.json")):
 		return StackProfile{
@@ -110,10 +96,6 @@ func DetectStack(repoRoot string) StackProfile {
 			BuildCmd: "npm run build --if-present",
 			TestCmd:  "npm test",
 			LintCmd:  "npm run lint --if-present",
-			Conventions: []string{
-				"Prefer strict TypeScript types over any.",
-				"Keep modules deterministic and side-effect free.",
-			},
 		}
 	default:
 		return StackProfile{
@@ -121,9 +103,6 @@ func DetectStack(repoRoot string) StackProfile {
 			BuildCmd: "printf '%s\\n' 'Configure project-specific required checks before approving work' >&2; exit 1",
 			TestCmd:  "printf '%s\\n' 'Configure project-specific required checks before approving work' >&2; exit 1",
 			LintCmd:  "printf '%s\\n' 'Configure project-specific required checks before approving work' >&2; exit 1",
-			Conventions: []string{
-				"Keep changes minimal, atomic, and well-tested.",
-			},
 		}
 	}
 }
@@ -341,30 +320,18 @@ func InitRepository(opts InitOptions) (*InitResult, error) {
 
 	// 2. .swarm/{project,architecture,conventions}.md
 	projectName := repositoryName(root, opts.UpstreamRemote)
-	projectMD := fmt.Sprintf("# Project: %s\n\n- **Primary Stack**: %s\n- **Build Command**: `%s`\n- **Test Command**: `%s`\n",
-		projectName, stack.Language, stack.BuildCmd, stack.TestCmd)
+	projectMD := fmt.Sprintf("# Project: %s\n", projectName)
 	if err := writeFile(".swarm/project.md", []byte(projectMD)); err != nil {
 		return nil, err
 	}
 
-	archMD := "# Architecture\n\n- Contract-driven work units live in GitHub Issues and are compiled into `.swarm/active/WORKUNIT.md` per isolated worktree.\n- Protected paths (`.github/workflows/**`, `.swarm/validation/**`, `.swarm/contracts/**`) are enforced by `swarm issue validate`.\n"
-	if err := writeFile(".swarm/architecture.md", []byte(archMD)); err != nil {
-		return nil, err
+	for _, path := range []string{".swarm/architecture.md", ".swarm/conventions.md"} {
+		if err := writeFile(path, nil); err != nil {
+			return nil, err
+		}
 	}
-
-	var convBuilder strings.Builder
-	convBuilder.WriteString("# Engineering Conventions\n\n")
-	for _, c := range stack.Conventions {
-		convBuilder.WriteString("- " + c + "\n")
-	}
-	if err := writeFile(".swarm/conventions.md", []byte(convBuilder.String())); err != nil {
-		return nil, err
-	}
-	// 2b. .swarm/goals.md, .swarm/SKILLS.md, AGENTS.md, .swarm/rules/, .swarm/skills/
+	// 2b. Agent entry point and optional repository guidance.
 	if err := copyEmbedded("templates/swarm/goals.md", ".swarm/goals.md"); err != nil {
-		return nil, err
-	}
-	if err := copyEmbedded("templates/swarm/SKILLS.md", ".swarm/SKILLS.md"); err != nil {
 		return nil, err
 	}
 	agentsTemplate, err := embeddedTemplates.ReadFile("templates/swarm/AGENTS.md")
@@ -378,9 +345,6 @@ func InitRepository(opts InitOptions) (*InitResult, error) {
 		return nil, err
 	}
 	if err := copyEmbedded("templates/swarm/rules/lessons.md", ".swarm/rules/lessons.md"); err != nil {
-		return nil, err
-	}
-	if err := copyEmbedded("templates/swarm/skills/triage-and-plan.md", ".swarm/skills/triage-and-plan.md"); err != nil {
 		return nil, err
 	}
 

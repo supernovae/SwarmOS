@@ -10,7 +10,7 @@ import (
 	"github.com/supernovae/swarmos/internal/harness"
 )
 
-func TestIssue83IssueAndPRPointerSequence(t *testing.T) {
+func TestIssueAndPRPointersResolveActiveTask(t *testing.T) {
 	root := t.TempDir()
 	runWorkspaceGit(t, root, "init", "-b", "main")
 	runWorkspaceGit(t, root, "config", "user.name", "Fixture")
@@ -41,9 +41,9 @@ func TestIssue83IssueAndPRPointerSequence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		commands := []string{"/swarm-plan", "swarm issue stage 83 --phase plan", "swarm issue review-plan 83", "/swarm-implement", "swarm issue validate 83", "swarm issue stage 83 --phase implement", "swarm issue renew 83", "swarm issue submit 83"}
+		status := "swarm issue status 83"
 		if pr {
-			commands = []string{"/swarm-plan", "swarm pr stage 321 --phase plan", "swarm pr work 321 --phase review", "/swarm-implement", "swarm pr validate 321", "swarm pr stage 321 --phase implement", "swarm issue renew 83", "swarm pr submit 321"}
+			status = "swarm pr status 321"
 		}
 		for _, file := range []string{"AGENTS.md", "CLAUDE.md"} {
 			raw, err := os.ReadFile(filepath.Join(root, file))
@@ -54,16 +54,13 @@ func TestIssue83IssueAndPRPointerSequence(t *testing.T) {
 			if !strings.Contains(text, outside) {
 				t.Fatal("outside instructions changed", text)
 			}
-			sequence := text[strings.Index(text, "/swarm-plan"):]
-			for _, command := range commands {
-				idx := strings.Index(sequence, command)
-				if idx < 0 {
-					t.Fatal("missing ordered command", command, text)
+			for _, want := range []string{".swarm/active/WORKUNIT.md", ".swarm/active/SYSTEM_PROMPT.md", status} {
+				if !strings.Contains(text, want) {
+					t.Fatalf("missing %s in %s: %s", want, file, text)
 				}
-				sequence = sequence[idx+len(command):]
 			}
-			if strings.Contains(text, "swarm pr renew") || strings.Contains(text, "swarm pr review-plan") {
-				t.Fatal(text)
+			if strings.Count(text, ActiveMarkerStart) != 1 || strings.Count(text, ActiveMarkerEnd) != 1 {
+				t.Fatalf("stale or missing active pointer in %s: %s", file, text)
 			}
 		}
 	}

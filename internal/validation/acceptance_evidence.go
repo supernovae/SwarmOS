@@ -140,9 +140,9 @@ func AcceptanceEvidenceWarnings(criteria []string, snapshot AcceptanceSnapshot) 
 			}
 			i := identity.Index - 1
 			var entry contract.AcceptanceEvidenceEntry
-			if seen[i] || json.Unmarshal(raw, &entry) != nil || strings.TrimSpace(entry.Criterion) != strings.TrimSpace(criteria[i]) || (entry.Status != "met" && entry.Status != "unmet") || (entry.Status == "met" && strings.TrimSpace(entry.Evidence) == "") {
+			if seen[i] || json.Unmarshal(raw, &entry) != nil || strings.TrimSpace(entry.Criterion) != strings.TrimSpace(criteria[i]) || (entry.Status != contract.AcceptanceMet && entry.Status != contract.AcceptanceUnmet) || (entry.Status == contract.AcceptanceMet && strings.TrimSpace(entry.Evidence) == "") {
 				reasons[i] = "malformed"
-			} else if entry.Status == "unmet" {
+			} else if entry.Status == contract.AcceptanceUnmet {
 				reasons[i] = "unmet"
 			} else {
 				reasons[i] = ""
@@ -234,14 +234,14 @@ func AssessAcceptance(criteria []string, snapshot AcceptanceSnapshot) Acceptance
 			}
 			seen[i] = true
 			switch e.Status {
-			case "met":
+			case contract.AcceptanceMet:
 				if strings.TrimSpace(e.Evidence) == "" {
 					malformed = true
 					reasons[i] = "malformed"
 				} else {
 					reasons[i] = ""
 				}
-			case "external":
+			case contract.AcceptanceExternal:
 				if strings.TrimSpace(e.Reason) == "" {
 					malformed = true
 					reasons[i] = "malformed"
@@ -249,7 +249,7 @@ func AssessAcceptance(criteria []string, snapshot AcceptanceSnapshot) Acceptance
 					reasons[i] = ""
 					a.External = append(a.External, AcceptanceWarning{e.Index, criteria[i], e.Reason})
 				}
-			case "unmet":
+			case contract.AcceptanceUnmet:
 				reasons[i] = "unmet"
 			default:
 				malformed = true
@@ -278,7 +278,7 @@ func AssessAcceptance(criteria []string, snapshot AcceptanceSnapshot) Acceptance
 		m, _ := decodeAcceptance(snapshot.Block)
 		for _, raw := range m.Criteria {
 			var e contract.AcceptanceEvidenceEntry
-			if json.Unmarshal(raw, &e) == nil && e.Status == "unmet" {
+			if json.Unmarshal(raw, &e) == nil && e.Status == contract.AcceptanceUnmet {
 				fmt.Fprintf(&b, "%d. %s\nEvidence: %s\nReason: %s\n", e.Index, e.Criterion, e.Evidence, e.Reason)
 			}
 		}

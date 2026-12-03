@@ -48,21 +48,9 @@ func CompilePRHarnessBundleWithCapabilitiesAtContext(ctx context.Context, worktr
 	if role == "" {
 		role = "planner"
 	}
-	pointer := fmt.Sprintf(`%s
-## Active SwarmOS Pull Request #%d (Work Unit %s, Issue #%d)
-
-- **Active Role**: `+"`%s`"+`
-- **Work Unit Contract**: `+"`.swarm/active/WORKUNIT.md`"+`
-- **System & Role Instructions**: `+"`.swarm/active/SYSTEM_PROMPT.md`"+`
-- **Plan Artifact Path**: `+"`.swarm/active/PLAN.md`"+`
-- **Test Plan Artifact Path**: `+"`.swarm/active/TEST_PLAN.md`"+`
-- **Review Artifact Path**: `+"`.swarm/active/REVIEW.md`"+`
-- **PR lifecycle**: `+"`swarm pr status %d`"+` -> `+"`swarm pr work %d`"+` -> `+"`swarm pr validate %d`"+` -> `+"`swarm pr submit %d`"+`
-- **Interactive artifacts**: /swarm-plan -> `+"`swarm pr stage %d --phase plan`"+` -> `+"`swarm pr work %[6]d --phase review`"+` (configured gate) -> /swarm-implement -> `+"`swarm pr validate %[6]d`"+` -> `+"`swarm pr stage %[11]d --phase implement`"+` -> `+"`swarm issue renew %[12]d`"+` -> `+"`swarm pr submit %[6]d`"+`
-- **Human plan gate**: an independent maintainer approves the linked plan with `+"`swarm issue review-plan %[12]d --approve`"+`
-
-Always read `+"`.swarm/active/WORKUNIT.md`"+` and `+"`.swarm/active/SYSTEM_PROMPT.md`"+` before making changes.
-%[13]s`, ActiveMarkerStart, prNumber, wu.ID, wu.IssueNumber, role, prNumber, prNumber, prNumber, prNumber, prNumber, prNumber, wu.IssueNumber, ActiveMarkerEnd)
+	heading := fmt.Sprintf("Active SwarmOS Pull Request #%d (Work Unit %s, Issue #%d)", prNumber, wu.ID, wu.IssueNumber)
+	status := fmt.Sprintf("swarm pr status %d", prNumber)
+	pointer := activeTaskPointer(heading, role, status)
 	return injectActivePointer(worktreePath, pointer)
 }
 

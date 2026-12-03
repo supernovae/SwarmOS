@@ -208,9 +208,6 @@ func TestBundleGuidanceAllRoles(t *testing.T) {
 					t.Fatalf("approved copy of %s = %q", path, copy)
 				}
 			}
-			if !strings.Contains(sys, "`.swarm/active/guidance/skills/triage-and-plan.md`") || strings.Contains(sys, "## 1. Interactive Roadmap Authoring") {
-				t.Fatal("unannotated scaffold skill should be index-only")
-			}
 			for _, marker := range []string{"dev-body-marker", "testing-body-marker", "all-body-marker", "bugfix-body-marker", "reference-body-marker"} {
 				want := 0
 				for _, s := range selected[role] {
@@ -256,9 +253,8 @@ func TestBundleTwentySkillsSize(t *testing.T) {
 		// The legacy composition inlined every skill file, trimmed, plus a blank line.
 		legacySkills += len(strings.TrimSpace(body)) + 2
 	}
-	bareRepo, bareBase := guidanceRepo(t, map[string]string{".swarm/skills/triage-and-plan.md": ""})
+	bareRepo, bareBase := guidanceRepo(t, nil)
 	bare, _ := compileGuidance(t, bareRepo, bareBase, "developer", guidanceWorkUnit("size"), nil)
-	skills[".swarm/skills/triage-and-plan.md"] = ""
 	repo, base := guidanceRepo(t, skills)
 	sys, _ := compileGuidance(t, repo, base, "developer", guidanceWorkUnit("size"), nil)
 	legacy := len(bare) + legacySkills
@@ -434,13 +430,12 @@ func TestBundleGuidanceBaseTransition(t *testing.T) {
 	}
 
 	baseC := commitGuidance(t, repo, map[string]string{
-		".swarm/skills/nested/new.md":      "",
-		".swarm/skills/nested/kept.md":     "",
-		".swarm/skills/triage-and-plan.md": "",
-		".swarm/SKILLS.md":                 "",
-		".swarm/rules/default.md":          "",
-		".swarm/rules/nested/sec.md":       "",
-		".swarm/rules/lessons.md":          "",
+		".swarm/skills/nested/new.md":  "",
+		".swarm/skills/nested/kept.md": "",
+		".swarm/SKILLS.md":             "",
+		".swarm/rules/default.md":      "",
+		".swarm/rules/nested/sec.md":   "",
+		".swarm/rules/lessons.md":      "",
 	})
 	sys, _ = compileGuidance(t, repo, baseC, "developer", guidanceWorkUnit("c"), nil)
 	if activeExists(t, repo, "guidance") || strings.Contains(sys, "## Skill index") || strings.Contains(sys, "rules-policy-marker") {
@@ -532,7 +527,7 @@ func TestBundleWorkUnitAndOrdering(t *testing.T) {
 				}
 				order = append(order, "\n---\n\n# Task\n", "Your task is Work Unit ISSUE-9 (#9). Read `.swarm/active/WORKUNIT.md`")
 				if pr > 0 {
-					order = append(order, "\n## PR revision\nRead ORIGINAL_PLAN.md")
+					order = append(order, revisionPointer)
 				}
 				last := -1
 				for _, marker := range order {
@@ -625,7 +620,7 @@ func TestPartialImplementationPromptCompilation(t *testing.T) {
 		t.Fatal(err)
 	}
 	prompt, _ := compileGuidance(t, repo, base, "developer", guidanceWorkUnit("partial"), nil)
-	for _, want := range []string{"Status: PARTIAL", "unmet acceptance criteria"} {
+	for _, want := range []string{"Status: PARTIAL", "IMPLEMENTATION.md"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("missing %q", want)
 		}

@@ -369,6 +369,13 @@ func TestInitScaffoldsGoalsSkillsIssueFormsAndCustomTemplateDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := os.MkdirAll(filepath.Join(customDir, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customDir, "skills", "consumer.md"), []byte("# Consumer Skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	// Pre-populate a custom issue form to verify non-force InitRepository preserves it
 	issueTmplDir := filepath.Join(root, ".github", "ISSUE_TEMPLATE")
 	if err := os.MkdirAll(issueTmplDir, 0o755); err != nil {
@@ -396,11 +403,10 @@ func TestInitScaffoldsGoalsSkillsIssueFormsAndCustomTemplateDir(t *testing.T) {
 	expectedFiles := []string{
 		"AGENTS.md",
 		".swarm/goals.md",
-		".swarm/SKILLS.md",
 		".swarm/rules/default.md",
 		".swarm/rules/lessons.md",
 		".swarm/rules/security.md",
-		".swarm/skills/triage-and-plan.md",
+		".swarm/skills/consumer.md",
 		".github/ISSUE_TEMPLATE/swarm-workunit.yml",
 		".github/ISSUE_TEMPLATE/swarm-community.yml",
 		".github/ISSUE_TEMPLATE/swarm-feature.yml",
@@ -417,6 +423,12 @@ func TestInitScaffoldsGoalsSkillsIssueFormsAndCustomTemplateDir(t *testing.T) {
 			t.Fatalf("expected %s to be created by InitRepository", rel)
 		}
 	}
+	for _, name := range []string{".swarm/SKILLS.md", ".swarm/skills/triage-and-plan.md"} {
+		if fileExists(filepath.Join(root, name)) {
+			t.Errorf("init installed retired default guidance %s", name)
+		}
+	}
+
 	if fileExists(filepath.Join(root, ".github/ISSUE_TEMPLATE/config.yml")) {
 		t.Fatal("init created the repository-wide issue chooser config")
 	}
@@ -640,7 +652,7 @@ func TestInitSharesRepositoryFilesWithoutTakingThemOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	agents := read("AGENTS.md")
-	if !strings.HasPrefix(agents, ownAgents) || !strings.Contains(agents, harnessSectionStart) || !strings.Contains(agents, ".swarm/SKILLS.md") {
+	if !strings.HasPrefix(agents, ownAgents) || !strings.Contains(agents, harnessSectionStart) || !strings.Contains(agents, ".swarm/active/WORKUNIT.md") {
 		t.Fatalf("AGENTS.md section not appended after the team's content:\n%s", agents)
 	}
 	if !slices.Contains(res.SectionFiles, "AGENTS.md") {
@@ -660,7 +672,7 @@ func TestInitSharesRepositoryFilesWithoutTakingThemOver(t *testing.T) {
 	if read("AGENTS.md") != agents {
 		t.Fatal("rerun changed AGENTS.md")
 	}
-	stale := strings.Replace(agents, "for the issue and PR workflow", "for an outdated workflow", 1)
+	stale := strings.Replace(agents, "before changing files", "after changing files", 1)
 	write("AGENTS.md", stale+"\n## Added later by the team\n")
 	if _, err := InitRepository(InitOptions{RepoRoot: root, SwarmVersion: "v0.6.0"}); err != nil {
 		t.Fatal(err)
@@ -1419,56 +1431,6 @@ func TestAgentTimeoutConfigAndDoctor(t *testing.T) {
 	}
 }
 
-func TestDeveloperSnapshotInstructions(t *testing.T) {
-	root := t.TempDir()
-	if _, err := InitRepository(InitOptions{RepoRoot: root}); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join(root, ".swarm/prompts/developer.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, text := range []string{"no Git metadata by design", "temporary repositories", "empty `.git` is not a reason to stop"} {
-		if !strings.Contains(string(data), text) {
-			t.Fatalf("missing snapshot instruction %q", text)
-		}
-	}
-}
-
-func TestShippedPRRevisionPrompts(t *testing.T) {
-	for role, terms := range map[string][]string{
-		"planner":   {"revision plan", "acceptance criterion", "finding/comment/check", "Do not restate"},
-		"reviewer":  {"original approved plan", "configured gate", "untrusted"},
-		"developer": {"already holds", "Change only", "Run developer-owned focused test plan commands", "coordinator owns the required policy run"},
-	} {
-		data, err := embeddedTemplates.ReadFile("templates/swarm/prompts/" + role + ".md")
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, term := range terms {
-			if !strings.Contains(string(data), term) {
-				t.Fatalf("%s lacks %q", role, term)
-			}
-		}
-	}
-}
-
-func TestDeveloperChangelogInstructions(t *testing.T) {
-	root := t.TempDir()
-	if _, err := InitRepository(InitOptions{RepoRoot: root}); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join(root, ".swarm/prompts/developer.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, term := range []string{"If the repository uses `changes/unreleased/`", "unique issue-based filename", "one `- ` bullet", "Leave `CHANGELOG.md` for maintainer releases"} {
-		if !strings.Contains(string(data), term) {
-			t.Fatalf("missing guidance %q", term)
-		}
-	}
-}
-
 func TestInitGoScaffoldChecksFormatting(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/fmtcheck\n\ngo 1.22\n"), 0o644); err != nil {
@@ -1564,57 +1526,6 @@ func TestInitPreservesCustomizedRequiredChecks(t *testing.T) {
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != string(custom) {
 		t.Fatalf("init replaced customized required checks: %q, %v", got, err)
-	}
-}
-
-func TestDeveloperRequiredCheckInstructions(t *testing.T) {
-	root := t.TempDir()
-	if _, err := InitRepository(InitOptions{RepoRoot: root}); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join(root, ".swarm/prompts/developer.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, text := range []string{
-		"Run only developer-owned focused checks in `.swarm/active/TEST_PLAN.md`",
-		"necessary targeted diagnostics for changed packages",
-		"coordinator runs the complete trusted-base required policy once after agent roles finish",
-		"coordinator-owned reference, not a per-role execution list",
-		"Agent observations remain advisory and cannot satisfy claim-bound validation or publication",
-		"Repeat commands only for relevant source changes, observed failures or an unresolved coverage concern",
-		"on changed files and packages (for Go: `gofmt`, `go vet`, and `go tool staticcheck`)",
-		"Fix lint and format findings",
-		"rather than leaving them for CI",
-	} {
-		if !strings.Contains(string(data), text) {
-			t.Fatalf("generated developer prompt lacks %q", text)
-		}
-	}
-}
-
-func TestPlannerSplitRecommendationInstructions(t *testing.T) {
-	root := t.TempDir()
-	if _, err := InitRepository(InitOptions{RepoRoot: root}); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(filepath.Join(root, ".swarm", "prompts", "planner.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	prompt := string(raw)
-	for _, want := range []string{
-		"total claim budget (lease.duration × (1 + max_renewals))",
-		"one plan, implement, and validate cycle can finish within it",
-		"\n   Split recommendation: required\n",
-		"Immediately after it, list the proposed child WorkUnits",
-		"`### <title>`, an **Objective**, and **Acceptance Criteria**",
-		"Omit the line entirely for a normal plan",
-		"a maintainer decides whether to decompose",
-	} {
-		if !strings.Contains(prompt, want) {
-			t.Errorf("planner prompt missing %q", want)
-		}
 	}
 }
 
@@ -1750,23 +1661,6 @@ func TestTrackerConfigMergedTypes(t *testing.T) {
 	}
 	if err := validateTrackerYAML([]byte("tracker: github\n---\ntracker: unknown\n")); err == nil {
 		t.Fatal("accepted multiple configuration documents")
-	}
-}
-
-func TestPlannerWorkUnitCorrectionInstructions(t *testing.T) {
-	root := t.TempDir()
-	if _, err := InitRepository(InitOptions{RepoRoot: root}); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(filepath.Join(root, ".swarm", "prompts", "planner.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	prompt := string(raw)
-	for _, want := range []string{"WorkUnit correction: required", "initial plan", "conflicting criteria with path:line evidence", "Still write TEST_PLAN.md mapping every acceptance criterion, including blocked coverage", "open review finding cannot be closed without changing the WorkUnit", "never approves a plan, edits the WorkUnit, resets or spends plan-review retries, or satisfies any gate"} {
-		if !strings.Contains(prompt, want) {
-			t.Errorf("planner prompt missing %q", want)
-		}
 	}
 }
 

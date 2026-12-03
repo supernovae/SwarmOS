@@ -3,21 +3,20 @@ package harness
 import (
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
 
-func TestDocumentationShellExamples(t *testing.T) {
-	bash, err := exec.LookPath("bash")
-	if err != nil {
-		t.Skip("bash is required to parse shell examples")
-	}
+func TestDocumentationExamplesAndLinks(t *testing.T) {
+	bash, _ := exec.LookPath("bash")
 	root := filepath.Join("..", "..")
 	files := []string{"README.md", "SECURITY.md"}
-	err = filepath.WalkDir(filepath.Join(root, "docs"), func(path string, entry fs.DirEntry, err error) error {
+	err := filepath.WalkDir(filepath.Join(root, "docs"), func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -38,13 +37,31 @@ func TestDocumentationShellExamples(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		checkShellExamples(t, bash, file, string(raw))
+		prose := checkShellExamples(t, bash, file, string(raw))
+		checkRelativeLinks(t, root, file, prose)
 	}
 }
 
-func checkShellExamples(t *testing.T, bash, file, source string) {
+var markdownLink = regexp.MustCompile(`\[[^\]\n]+\]\((?:<([^>\n]+)>|([^\s)]+))`)
+
+func checkRelativeLinks(t *testing.T, root, file, source string) {
+	t.Helper()
+	for _, match := range markdownLink.FindAllStringSubmatch(source, -1) {
+		destination := match[1] + match[2]
+		u, err := url.Parse(destination)
+		if err != nil || u.IsAbs() || u.Host != "" || u.Path == "" || strings.HasPrefix(u.Path, "/") {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(root, filepath.Dir(file), filepath.FromSlash(u.Path))); err != nil {
+			t.Errorf("%s: unresolved local link %q: %v", file, destination, err)
+		}
+	}
+}
+
+func checkShellExamples(t *testing.T, bash, file, source string) string {
 	t.Helper()
 	lines := strings.Split(source, "\n")
+	var prose strings.Builder
 	var fence string
 	var start int
 	var shell bool
@@ -52,7 +69,7 @@ func checkShellExamples(t *testing.T, bash, file, source string) {
 		trimmed := strings.TrimSpace(line)
 		if fence != "" {
 			if strings.HasPrefix(trimmed, fence) && strings.Trim(trimmed, fence[:1]) == "" {
-				if shell {
+				if shell && bash != "" {
 					t.Run(fmt.Sprintf("%s:%d", file, start+1), func(t *testing.T) {
 						cmd := exec.CommandContext(t.Context(), bash, "--noprofile", "--norc", "-n")
 						cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
@@ -76,8 +93,13 @@ func checkShellExamples(t *testing.T, bash, file, source string) {
 			shell = lang == "bash" || lang == "sh"
 			break
 		}
+		if fence == "" {
+			prose.WriteString(line)
+			prose.WriteByte('\n')
+		}
 	}
 	if fence != "" && shell {
 		t.Errorf("%s:%d: unclosed shell example", file, start+1)
 	}
+	return prose.String()
 }

@@ -30,6 +30,7 @@ func (a *CLIAdapter) runIsolated(ctx context.Context, req RunRequest, lifecycle 
 		}
 		req.SystemPrompt = filepath.ToSlash(rel)
 	}
+	req.TaskPrompt = "The isolated workspace is a source snapshot. Git-based tests can create temporary repositories.\n\n" + req.TaskPrompt
 	bin, args := a.BuildCommand(req)
 	var out process.Output
 	transcript := newDiagnosticsTail()

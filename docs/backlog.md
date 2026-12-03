@@ -120,9 +120,9 @@ Swap `gomod` for your ecosystems (`npm`, `pip`, `cargo`, and so on). See GitHub'
 
 ### Why GitHub Actions bumps fail SwarmOS Validation
 
-An Actions update edits `.github/workflows/**`, which `.swarm/validation/required-checks.yaml` lists under `protected_paths`. `swarm repo validate` in CI therefore fails on those PRs. That's on purpose: a bot re-pinning the actions your CI runs is exactly the kind of change a maintainer should look at. You have two ways through:
+An Actions update edits `.github/workflows/**`, which `.swarm/validation/required-checks.yaml` lists under `protected_paths`. SwarmOS CI enforces those paths on Dependabot PRs. Maintainers can bring the reviewed updates into CI in either of two ways.
 
-1. **Review and merge it yourself.** Read the new pins, then merge with that check failing.
+1. **Open a direct maintainer PR.** Verify the new pins against the upstream releases and apply them on a branch in the repository. Link the Dependabot PRs for context. SwarmOS CI lists protected-path changes on same-repository maintainer PRs and runs the applicable trusted checks. Dependabot normally closes its matching PRs once the updates land.
 2. **Adopt it as a WorkUnit** with `allow_harness_changes: true`, as described below. Approving that WorkUnit is your explicit sign-off for touching workflows.
 
 ### Adopt updates as a WorkUnit

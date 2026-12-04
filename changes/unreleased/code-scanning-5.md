@@ -1,0 +1,1 @@
+- Remove overflow-prone allocation sizing when copying validation reuse metadata.

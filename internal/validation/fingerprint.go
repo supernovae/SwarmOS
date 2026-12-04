@@ -145,7 +145,7 @@ func reuseWithReasonAt(ctx context.Context, root string, opts ValidateOptions, o
 		if err != nil {
 			return nil, "", err
 		}
-		metadata := make(map[string]string, len(art.Metadata)+2)
+		metadata := make(map[string]string, len(art.Metadata))
 		for k, v := range art.Metadata {
 			metadata[k] = v
 		}
